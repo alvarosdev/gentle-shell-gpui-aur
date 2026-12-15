@@ -18,6 +18,13 @@ if grep -Fxq 'pkgbase = gentle-shell-gpui-git' /recipe/.SRCINFO; then
   fi
   # Pin only this build's copy. The artifact and AUR recipe still track main.
   sed -i "/^source=/s/#branch=main\"/#commit=$1\"/" PKGBUILD
+  if [[ ${2:-build} == prepare ]]; then
+    makepkg --cleanbuild --noconfirm --nobuild
+    checkout=src/gentle-shell-gpui
+    desktop-file-validate "$checkout/packaging/linux/gentle-shell-gpui.desktop"
+    test -s "$checkout/packaging/icons/icon-512.png"
+    exit 0
+  fi
 fi
 # Keep the Rust build within hosted runner disk and memory limits.
 echo 'OPTIONS+=(!debug)' > .makepkg.conf
