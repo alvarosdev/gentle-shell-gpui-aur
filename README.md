@@ -1,4 +1,31 @@
+<div align="center">
+
 # Gentle Shell GPUI para AUR
+
+![Proyecto no oficial](https://img.shields.io/badge/proyecto-NO_OFICIAL-E5484D?style=for-the-badge)
+[![Arch Linux x86_64](https://img.shields.io/badge/Arch_Linux-x86__64-1793D1?style=for-the-badge&logo=archlinux&logoColor=white)](https://archlinux.org/)
+[![Autor original: Gentleman Programming](https://img.shields.io/badge/autor_original-Gentleman_Programming-F095C8?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Gentleman-Programming)
+
+[![AUR bin](https://img.shields.io/aur/version/gentle-shell-gpui-bin?style=for-the-badge&logo=archlinux&logoColor=white&label=AUR%20bin&color=3FB950)](https://aur.archlinux.org/packages/gentle-shell-gpui-bin)
+[![AUR git](https://img.shields.io/aur/version/gentle-shell-gpui-git?style=for-the-badge&logo=git&logoColor=white&label=AUR%20git&color=F78166)](https://aur.archlinux.org/packages/gentle-shell-gpui-git)
+
+</div>
+
+> [!CAUTION]
+> **Este es un proyecto comunitario y NO oficial.** No tiene relación directa con [Gentleman Programming](https://github.com/Gentleman-Programming), ni está afiliado, patrocinado o respaldado por su autor.
+>
+> Este repositorio solo automatiza el empaquetado y la publicación en AUR para instalar la app en Arch Linux, en dos variantes: `bin` (binarios de la última release) y `git` (compilada desde `main`).
+
+> [!IMPORTANT]
+> **Todo el crédito de la aplicación es de [Gentleman Programming](https://github.com/Gentleman-Programming)** (Alan Buscaglia), su autor original. Repositorios originales:
+>
+> - 🖥️ [gentle-shell-gpui](https://github.com/Gentleman-Programming/gentle-shell-gpui): la app de escritorio que se empaqueta aquí
+> - 🐚 [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell): Gentle Shell, la herramienta sobre la que funciona la app
+>
+> Los nombres, marcas y logotipos pertenecen a su autor. Ver [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
+
+> [!TIP]
+> ¿Encontraste un error? Si es de la **instalación o el paquete**, repórtalo [en este repo](https://github.com/alvarosdev/gentle-shell-gpui-aur/issues). Si es de la **app**, repórtalo en el [repo original](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues). Y si te gusta, ⭐ déjale una estrella al [proyecto original](https://github.com/Gentleman-Programming/gentle-shell-gpui).
 
 Recetas comunitarias para instalar [Gentle Shell GPUI](https://github.com/Gentleman-Programming/gentle-shell-gpui) en Arch Linux x86_64. Ambas incluyen la aplicación, el servidor, el lanzador de escritorio y el icono. Elige una de las dos porque instalan los mismos ejecutables.
 
