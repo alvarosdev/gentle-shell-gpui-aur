@@ -4,10 +4,21 @@ import gzip
 import hashlib
 import io
 from pathlib import Path
+import struct
 import tarfile
 import unittest
+import zlib
 
 import prepare
+
+
+def png_icon():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 512, 512, 8, 0, 0, 0, 0)
+    pixels = zlib.compress(bytes(513 * 512))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
 
 
 class ArchiveTest(unittest.TestCase):
@@ -21,7 +32,7 @@ class ArchiveTest(unittest.TestCase):
             "gentle-shell-server": self.elf,
             f"{prepare.APP}.desktop": (f"[Desktop Entry]\nType=Application\nName=Example\n"
                                       f"Icon={prepare.APP}\nExec={prepare.APP} %f\n").encode(),
-            f"{prepare.APP}.png": b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x02\0\0\0\x02\0",
+            f"{prepare.APP}.png": png_icon(),
         }
 
     def archive(self):
@@ -58,6 +69,15 @@ class ArchiveTest(unittest.TestCase):
         raw = gzip.decompress(self.archive())
         with self.assertRaises((ValueError, tarfile.TarError)):
             self.check(gzip.compress(raw.rstrip(b"\0")))
+
+    def test_hidden_data_after_tar_end(self):
+        with self.assertRaisesRegex(ValueError, "after tar end"):
+            self.check(self.archive() + gzip.compress(b"unexpected"))
+
+    def test_truncated_png(self):
+        self.files[f"{prepare.APP}.png"] = png_icon()[:-12]
+        with self.assertRaisesRegex(ValueError, "PNG"):
+            self.check(self.archive())
 
     def test_truncated_executable(self):
         for length in (20, 64, 1024):

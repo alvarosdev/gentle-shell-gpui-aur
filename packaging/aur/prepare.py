@@ -151,8 +151,23 @@ def check_archive(data, version, digest):
         with tarfile.open(fileobj=raw, mode="r:") as tar:
             check_members(tar, version)
             raw.seek(tar.offset)
-            if raw.read(1024) != bytes(1024) or any(map(any, iter(lambda: raw.read(65536), b""))):
+            if raw.read(1024) != bytes(1024):
                 raise ValueError("Invalid tar end marker")
+            while padding := raw.read(65536):
+                if any(padding):
+                    raise ValueError("Unexpected data after tar end marker")
+
+
+def check_icon(file, size):
+    # Check PNG framing locally. CI also decodes the packaged image with Pillow.
+    header = file.read(33)
+    if (size < 57 or not header.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+            or header[16:24] != struct.pack(">II", 512, 512)
+            or header[29:33] != struct.pack(">I", zlib.crc32(header[12:29]))):
+        raise ValueError("Expected a 512x512 PNG icon")
+    file.seek(size - 12)
+    if file.read() != b"\0\0\0\0IEND\xaeB\x60\x82":
+        raise ValueError("Invalid PNG end marker")
 
 
 def check_members(tar, version):
@@ -171,8 +186,7 @@ def check_members(tar, version):
                     raise ValueError("Missing executable bit")
                 check_elf(file, entry.size)
             elif entry.name.endswith(".png"):
-                if file.read(24) != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 512, 512):
-                    raise ValueError("Expected a 512x512 PNG icon")
+                check_icon(file, entry.size)
             else:
                 lines = file.read(65536).decode().splitlines()
                 if (entry.size > 65536 or not {"[Desktop Entry]", "Type=Application", f"Icon={APP}"}.issubset(lines)
