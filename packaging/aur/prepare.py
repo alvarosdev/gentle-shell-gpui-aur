@@ -44,13 +44,45 @@ def latest_binary():
     filename = f"{APP}-{version}-linux-x86_64.tar.gz"
     base = f"{GITHUB}/releases/download/{tag}/"
     assets = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
-    sums = download(base + "SHA256SUMS", 65536)
-    if assets["SHA256SUMS"] != "sha256:" + hashlib.sha256(sums).hexdigest():
+    digests = []
+    for name in (filename, "SHA256SUMS"):
+        match = re.fullmatch(r"sha256:([0-9a-f]{64})", assets.get(name) or "")
+        if not match:
+            raise ValueError(f"Missing or invalid GitHub digest for {name}")
+        digests.append(match[1])
+    return version, digests[0], base + filename, digests[1]
+
+
+def verify_release_checksums(url, digest, sums_digest):
+    base, filename = url.rsplit("/", 1)
+    sums = download(f"{base}/SHA256SUMS", 65536)
+    if hashlib.sha256(sums).hexdigest() != sums_digest:
         raise ValueError("GitHub digest mismatch for SHA256SUMS")
     hashes = re.findall(rf"^([0-9a-f]{{64}})  {re.escape(filename)}$", sums.decode(), re.M)
-    if len(hashes) != 1 or assets[filename] != "sha256:" + hashes[0]:
+    if hashes != [digest]:
         raise ValueError("Missing or conflicting release checksum")
-    return version, hashes[0], base + filename
+
+
+def published_binary_is_current(version, digest):
+    # This lookup skips work only. The publisher checks the AUR Git state before pushing.
+    try:
+        current = download(f"https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={APP}-bin", 65536)
+    except subprocess.CalledProcessError:
+        return False
+    if not current.startswith(f"pkgbase = {APP}-bin\n".encode()):
+        return False
+    published = re.search(rb"^\tpkgver = ([0-9]+\.[0-9]+\.[0-9]+)$", current, re.M)
+    if not published:
+        return False
+    published_version = published[1].decode("ascii")
+    if tuple(map(int, published_version.split("."))) > tuple(map(int, version.split("."))):
+        raise ValueError("Release is older than the version published on AUR")
+    if published_version != version:
+        return False
+    published_hash = re.search(rb"^\tsha256sums = (.+)$", current, re.M)
+    if not published_hash or published_hash[1] != digest.encode("ascii"):
+        raise ValueError("The published digest has changed for the same release")
+    return True
 
 
 def check_archive(data, version, digest):
@@ -125,23 +157,15 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     if args.package in ("bin", "both"):
-        version, digest, url = latest_binary()
+        version, digest, url, sums_digest = latest_binary()
         recipe = binary_recipe(version, digest)
-        if args.scheduled:
-            # A public metadata lookup is only an optimization. Recheck Git before any push.
-            try:
-                current = download(f"https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={APP}-bin", 65536)
-            except subprocess.CalledProcessError:
-                current = b""
-            if f"\tpkgver = {version}\n".encode() in current:
-                if f"\tsha256sums = {digest}\n".encode() not in current:
-                    raise ValueError("The published digest has changed for the same release")
-                print("AUR already has this release")
-                return
-        if args.recheck:
-            if (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
-                raise ValueError("Release changed between validation and publication")
-        else:
+        if args.scheduled and published_binary_is_current(version, digest):
+            print("AUR already has this release")
+            return
+        if args.recheck and (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
+            raise ValueError("Release changed between validation and publication")
+        verify_release_checksums(url, digest, sums_digest)
+        if not args.recheck:
             check_archive(download(url, 128 * 2**20), version, digest)
         render("bin", recipe, output)
         if "GITHUB_OUTPUT" in os.environ:

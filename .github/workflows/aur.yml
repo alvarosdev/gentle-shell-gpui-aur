@@ -47,6 +47,9 @@ jobs:
             args+=(--scheduled)
           fi
           python3 packaging/aur/prepare.py "${args[@]}"
+      - name: Test scheduled release checks
+        if: github.event_name == 'push'
+        run: python3 -m unittest discover -s packaging/aur
       - name: Test both pushes and retries on temporary Git remotes
         if: github.event_name == 'push'
         env:
