@@ -45,12 +45,23 @@ field() {
   awk -v field="$1" '$1 == field && $2 == "=" {print $3; exit}' "$2"
 }
 
-publish() {
+compare_versions() {
+  if command -v vercmp >/dev/null; then
+    vercmp "$1" "$2"
+  else
+    docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+      --user=65534:65534 "$(<"$here/arch-image")" vercmp "$1" "$2"
+  fi
+}
+
+pending=()
+stage_package() {
   local name="gentle-shell-gpui-$1"
   local repo="$scratch/$name" source="$scratch/recipes/$name"
-  local version revision old_version old_revision
+  local version revision old_version old_revision epoch old_epoch comparison
   version="$(field pkgver "$source/.SRCINFO")"
   revision="$(field pkgrel "$source/.SRCINFO")"
+  epoch="$(field epoch "$source/.SRCINFO")"
   [[ "$(field pkgbase "$source/.SRCINFO")" == "$name" && -n $version && $revision =~ ^[0-9]+$ ]]
 
   # Never check out, source or run a recipe from the destination repository.
@@ -60,6 +71,7 @@ publish() {
     git -C "$repo" show HEAD:.SRCINFO > "$repo/previous"
     old_version="$(field pkgver "$repo/previous")"
     old_revision="$(field pkgrel "$repo/previous")"
+    old_epoch="$(field epoch "$repo/previous")"
     if [[ "$(field pkgbase "$repo/previous")" != "$name" || -z $old_version || ! $old_revision =~ ^[0-9]+$ ]]; then
       echo "Invalid published metadata for $name" >&2
       return 1
@@ -69,7 +81,8 @@ publish() {
       echo "Refusing a different checksum for $name $version" >&2
       return 1
     fi
-    if ! printf '%s\n' "$old_version-$old_revision" "$version-$revision" | sort -V -C; then
+    comparison="$(compare_versions "${old_epoch:-0}:$old_version-$old_revision" "${epoch:-0}:$version-$revision")"
+    if [[ $comparison != -1 && $comparison != 0 ]]; then
       echo "Refusing to downgrade $name" >&2
       return 1
     fi
@@ -81,17 +94,23 @@ publish() {
     echo "$name is already current."
     return
   fi
-  if [[ $version-$revision == "${old_version:-}-${old_revision:-}" ]]; then
+  if [[ ${comparison:-} == 0 ]]; then
     echo "Recipe changed for $name. Increment pkgrel before publishing." >&2
     return 1
   fi
   git -C "$repo" commit -m "$name $version-$revision"
-  git -C "$repo" push origin HEAD:master
+  pending+=("$repo")
 }
 
 if [[ $variant == both ]]; then
-  publish bin
-  publish git
+  stage_package bin
+  stage_package git
 else
-  publish "$variant"
+  stage_package "$variant"
 fi
+
+# Validate every destination before the first push. A network failure may still
+# leave a partial publication, so unchanged repositories are skipped on retry.
+for repo in "${pending[@]}"; do
+  git -C "$repo" push origin HEAD:master
+done

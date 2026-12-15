@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: 0BSD
+"""Test release contents independently of the hashes supplied by GitHub."""
+import gzip
+import hashlib
+import io
+from pathlib import Path
+import struct
+import tarfile
+import unittest
+import zlib
+
+import prepare
+
+
+def png_icon():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 512, 512, 8, 0, 0, 0, 0)
+    pixels = zlib.compress(bytes(513 * 512))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+
+
+class ArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.version = "1.0.0"
+        self.folder = f"{prepare.APP}-{self.version}"
+        # Use a real, small x86_64 ELF on the Linux build runner. Never execute it.
+        self.elf = Path("/usr/bin/true").read_bytes()
+        self.files = {
+            prepare.APP: self.elf,
+            "gentle-shell-server": self.elf,
+            f"{prepare.APP}.desktop": (f"[Desktop Entry]\nType=Application\nName=Example\n"
+                                      f"Icon={prepare.APP}\nExec={prepare.APP} %f\n").encode(),
+            f"{prepare.APP}.png": png_icon(),
+        }
+
+    def archive(self):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as tar:
+            for name, content in self.files.items():
+                entry = tarfile.TarInfo(f"{self.folder}/{name}")
+                entry.mode = 0o755
+                entry.size = len(content)
+                tar.addfile(entry, io.BytesIO(content))
+        return output.getvalue()
+
+    def check(self, data):
+        prepare.check_archive(data, self.version, hashlib.sha256(data).hexdigest())
+
+    def test_expected_layout(self):
+        self.check(self.archive())
+
+    def test_corrupt_download(self):
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            prepare.check_archive(self.archive(), self.version, "0" * 64)
+
+    def test_missing_gzip_footer(self):
+        with self.assertRaises(EOFError):
+            self.check(self.archive()[:-8])
+
+    def test_invalid_gzip_crc(self):
+        data = bytearray(self.archive())
+        data[-8] ^= 1
+        with self.assertRaises(gzip.BadGzipFile):
+            self.check(data)
+
+    def test_missing_tar_end(self):
+        raw = gzip.decompress(self.archive())
+        with self.assertRaises((ValueError, tarfile.TarError)):
+            self.check(gzip.compress(raw.rstrip(b"\0")))
+
+    def test_hidden_data_after_tar_end(self):
+        with self.assertRaisesRegex(ValueError, "after tar end"):
+            self.check(self.archive() + gzip.compress(b"unexpected"))
+
+    def test_truncated_png(self):
+        self.files[f"{prepare.APP}.png"] = png_icon()[:-12]
+        with self.assertRaisesRegex(ValueError, "PNG"):
+            self.check(self.archive())
+
+    def test_truncated_executable(self):
+        for length in (20, 64, 1024):
+            with self.subTest(length=length), self.assertRaisesRegex(ValueError, "ELF"):
+                self.files[prepare.APP] = self.elf[:length]
+                self.check(self.archive())
+
+    def test_wrong_architecture(self):
+        self.files["gentle-shell-server"] = self.elf[:18] + b"\xb7\x00" + self.elf[20:]
+        with self.assertRaisesRegex(ValueError, "x86_64"):
+            self.check(self.archive())
+
+    def test_invalid_resources(self):
+        for suffix in ("png", "desktop"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                name = f"{prepare.APP}.{suffix}"
+                original = self.files[name]
+                self.files[name] = b"?"
+                data = self.archive()
+                self.files[name] = original
+                self.check(data)
+
+    def test_extra_or_missing_file(self):
+        self.files["extra"] = b"x"
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.check(self.archive())
+        del self.files["extra"], self.files["gentle-shell-server"]
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            self.check(self.archive())

@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: 0BSD
-"""Check which release files the scheduled workflow requests."""
+"""Exercise release selection, retries and upstream metadata without a network."""
 
+import base64
 import hashlib
 import json
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +41,8 @@ class ScheduledBinaryTest(unittest.TestCase):
         srcinfo = (f"pkgbase = {prepare.APP}-bin\n\tpkgver = {published}\n"
                    f"\tsha256sums = {published_digest}\n\tsha256sums = {self.digest}\n")
         responses = {self.api: self.release, self.aur: srcinfo.encode(),
+                     f"https://api.github.com/repos/{prepare.REPO}/git/ref/heads/main":
+                         json.dumps({"object": {"sha": "a" * 40}}).encode(),
                      f"{self.base}/SHA256SUMS": self.manifest,
                      f"{self.base}/{self.filename}": self.archive}
 
@@ -46,6 +52,7 @@ class ScheduledBinaryTest(unittest.TestCase):
 
         with (patch.object(sys, "argv", self.args), patch.dict(prepare.os.environ, clear=True),
               patch.object(prepare, "download", side_effect=download),
+              patch.object(prepare, "check_upstream"),
               patch.object(prepare, "check_archive") as check_archive,
               patch.object(prepare, "render") as render):
             prepare.main()
@@ -73,3 +80,93 @@ class ScheduledBinaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "older than the version published"):
             self.run_scheduled("10.10.0", self.digest)
         self.assertEqual(self.requests, [self.api, self.aur])
+
+    def test_both_still_renders_git_when_bin_is_current(self):
+        self.args[1] = "both"
+        archive, render = self.run_scheduled(self.version, self.digest)
+        archive.assert_not_called()
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args[0], "git")
+
+    def test_recheck_requires_the_validated_release(self):
+        with (patch.dict(prepare.os.environ, {"VERIFIED_VERSION": self.version, "VERIFIED_SHA256": "0" * 64}),
+              patch.object(sys, "argv", ["prepare.py", "bin", "--recheck"]),
+              patch.object(prepare, "github_api", return_value=json.loads(self.release)),
+              patch.object(prepare, "download") as download):
+            with self.assertRaisesRegex(ValueError, "changed between"):
+                prepare.main()
+            download.assert_not_called()
+
+    def test_aur_unavailable_does_not_skip_validation(self):
+        with patch.object(prepare, "download", side_effect=subprocess.CalledProcessError(22, "curl")):
+            self.assertFalse(prepare.published_binary_is_current(self.version, self.digest))
+
+    def test_reject_conflicting_manifest_entries(self):
+        manifest = self.manifest + f"{'0' * 64} *{self.filename}\n".encode()
+        with patch.object(prepare, "download", return_value=manifest):
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                prepare.verify_release_checksums(f"{self.base}/{self.filename}", self.digest,
+                                                 hashlib.sha256(manifest).hexdigest())
+
+    def test_manifest_digest_is_checked(self):
+        with patch.object(prepare, "download", return_value=self.manifest):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                prepare.verify_release_checksums(f"{self.base}/{self.filename}", self.digest, "0" * 64)
+
+    def test_new_version_resets_pkgrel(self):
+        recipe = prepare.binary_recipe(self.version, self.digest)
+        self.assertIn("\npkgrel=1\n", recipe)
+        self.assertIn(f"pkgver={self.version}\n", recipe)
+
+
+class UpstreamTest(unittest.TestCase):
+    def check_tree(self, license_name, extra=()):
+        paths = ["Cargo.toml", *extra]
+        tree = {"truncated": False, "tree": [
+            {"path": name, "type": "blob", "sha": "123"} for name in paths
+        ]}
+        manifest = f'[workspace.package]\nlicense = "{license_name}"'.encode()
+        with patch.object(prepare, "github_api", side_effect=[tree, {"content": base64.b64encode(manifest)}]):
+            prepare.check_upstream("a" * 40, development=True)
+
+    def test_license_change_requires_review(self):
+        with self.assertRaisesRegex(ValueError, "license changed"):
+            self.check_tree("Apache-2.0")
+
+    def test_official_license_requires_review(self):
+        with self.assertRaisesRegex(ValueError, "license file"):
+            self.check_tree("MIT", ["LICENSE.md"])
+
+    def test_missing_development_files(self):
+        with self.assertRaisesRegex(ValueError, "Missing development package sources"):
+            self.check_tree("MIT")
+
+    def test_git_prepare_and_recheck_use_the_same_commit(self):
+        commit = "a" * 40
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(prepare.os.environ, clear=True),
+              patch.object(prepare, "github_api", return_value={"object": {"sha": commit}}) as api,
+              patch.object(prepare, "check_upstream") as check_upstream,
+              patch.object(prepare, "render") as render):
+            outputs = Path(directory) / "outputs"
+            prepare.os.environ["GITHUB_OUTPUT"] = str(outputs)
+            with patch.object(sys, "argv", ["prepare.py", "git"]):
+                prepare.main()
+            self.assertIn(f"git_commit={commit}\n", outputs.read_text())
+            api.assert_called_once_with("git/ref/heads/main")
+            check_upstream.assert_called_once_with(commit, development=True)
+            self.assertIn("#branch=main", render.call_args.args[1])
+
+            api.reset_mock()
+            check_upstream.reset_mock()
+            with (patch.dict(prepare.os.environ, {"VERIFIED_GIT_COMMIT": commit}),
+                  patch.object(sys, "argv", ["prepare.py", "git", "--recheck"])):
+                prepare.main()
+            api.assert_not_called()
+            check_upstream.assert_called_once_with(commit, development=True)
+
+    def test_git_recheck_requires_a_commit(self):
+        with (patch.dict(prepare.os.environ, clear=True),
+              patch.object(sys, "argv", ["prepare.py", "git", "--recheck"]),
+              self.assertRaisesRegex(ValueError, "full upstream Git commit")):
+            prepare.main()
