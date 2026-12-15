@@ -36,6 +36,7 @@ jobs:
       ready: ${{ steps.prepare.outputs.ready }}
       version: ${{ steps.prepare.outputs.version }}
       sha256: ${{ steps.prepare.outputs.sha256 }}
+      git_commit: ${{ steps.prepare.outputs.git_commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,15 +63,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_VERSION: ${{ steps.prepare.outputs.version }}
           VERIFIED_SHA256: ${{ steps.prepare.outputs.sha256 }}
+          VERIFIED_GIT_COMMIT: ${{ steps.prepare.outputs.git_commit }}
         run: packaging/aur/test-publish.sh
       - name: Build and inspect packages in clean Arch containers
         if: steps.prepare.outputs.ready == 'true'
+        env:
+          VERIFIED_GIT_COMMIT: ${{ steps.prepare.outputs.git_commit }}
         run: |
           for recipe in "$PWD"/out/gentle-shell-gpui-*; do
             docker run --rm --security-opt=no-new-privileges \
               --mount "type=bind,src=$recipe,dst=/recipe,readonly" \
               --mount "type=bind,src=$PWD/packaging/aur/check-build.sh,dst=/check-build.sh,readonly" \
-              "$(cat packaging/aur/arch-image)" bash /check-build.sh
+              "$(cat packaging/aur/arch-image)" bash /check-build.sh "$VERIFIED_GIT_COMMIT"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.prepare.outputs.ready == 'true'
@@ -103,6 +107,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_VERSION: ${{ needs.validate.outputs.version }}
           VERIFIED_SHA256: ${{ needs.validate.outputs.sha256 }}
+          VERIFIED_GIT_COMMIT: ${{ needs.validate.outputs.git_commit }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com

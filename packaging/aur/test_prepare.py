@@ -4,8 +4,10 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +41,8 @@ class ScheduledBinaryTest(unittest.TestCase):
         srcinfo = (f"pkgbase = {prepare.APP}-bin\n\tpkgver = {published}\n"
                    f"\tsha256sums = {published_digest}\n\tsha256sums = {self.digest}\n")
         responses = {self.api: self.release, self.aur: srcinfo.encode(),
+                     f"https://api.github.com/repos/{prepare.REPO}/git/ref/heads/main":
+                         json.dumps({"object": {"sha": "a" * 40}}).encode(),
                      f"{self.base}/SHA256SUMS": self.manifest,
                      f"{self.base}/{self.filename}": self.archive}
 
@@ -123,7 +127,7 @@ class UpstreamTest(unittest.TestCase):
         ]}
         manifest = f'[workspace.package]\nlicense = "{license_name}"'.encode()
         with patch.object(prepare, "github_api", side_effect=[tree, {"content": base64.b64encode(manifest)}]):
-            prepare.check_upstream("main")
+            prepare.check_upstream("a" * 40, development=True)
 
     def test_license_change_requires_review(self):
         with self.assertRaisesRegex(ValueError, "license changed"):
@@ -136,3 +140,33 @@ class UpstreamTest(unittest.TestCase):
     def test_missing_development_files(self):
         with self.assertRaisesRegex(ValueError, "Missing development package sources"):
             self.check_tree("MIT")
+
+    def test_git_prepare_and_recheck_use_the_same_commit(self):
+        commit = "a" * 40
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(prepare.os.environ, clear=True),
+              patch.object(prepare, "github_api", return_value={"object": {"sha": commit}}) as api,
+              patch.object(prepare, "check_upstream") as check_upstream,
+              patch.object(prepare, "render") as render):
+            outputs = Path(directory) / "outputs"
+            prepare.os.environ["GITHUB_OUTPUT"] = str(outputs)
+            with patch.object(sys, "argv", ["prepare.py", "git"]):
+                prepare.main()
+            self.assertIn(f"git_commit={commit}\n", outputs.read_text())
+            api.assert_called_once_with("git/ref/heads/main")
+            check_upstream.assert_called_once_with(commit, development=True)
+            self.assertIn("#branch=main", render.call_args.args[1])
+
+            api.reset_mock()
+            check_upstream.reset_mock()
+            with (patch.dict(prepare.os.environ, {"VERIFIED_GIT_COMMIT": commit}),
+                  patch.object(sys, "argv", ["prepare.py", "git", "--recheck"])):
+                prepare.main()
+            api.assert_not_called()
+            check_upstream.assert_called_once_with(commit, development=True)
+
+    def test_git_recheck_requires_a_commit(self):
+        with (patch.dict(prepare.os.environ, clear=True),
+              patch.object(sys, "argv", ["prepare.py", "git", "--recheck"]),
+              self.assertRaisesRegex(ValueError, "full upstream Git commit")):
+            prepare.main()

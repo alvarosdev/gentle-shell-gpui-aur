@@ -45,8 +45,8 @@ def github_api(path):
     return json.loads(response)
 
 
-def check_upstream(ref):
-    # Inspect the manifest from the same tree, even if main moves during validation.
+def check_upstream(ref, *, development=False):
+    # Read the manifest blob from the selected tree.
     tree = github_api(f"git/trees/{ref}?recursive=1")
     if tree["truncated"]:
         raise ValueError("Cannot verify an incomplete upstream tree")
@@ -58,7 +58,7 @@ def check_upstream(ref):
     cargo = tomllib.loads(base64.b64decode(manifest["content"]).decode())
     if cargo["workspace"]["package"]["license"] != "MIT":
         raise ValueError("Upstream license changed")
-    if ref == "main":
+    if development:
         required = {"Cargo.lock", "packaging/linux/gentle-shell-gpui.desktop",
                     "packaging/icons/icon-512.png"}
         if missing := required - files.keys():
@@ -237,6 +237,20 @@ def render(variant, recipe, output):
     print(f"Generated {directory}")
 
 
+def prepare_git(args, output):
+    if args.recheck:
+        commit = os.environ.get("VERIFIED_GIT_COMMIT", "")
+    else:
+        commit = github_api("git/ref/heads/main")["object"]["sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected a full upstream Git commit")
+    check_upstream(commit, development=True)
+    render("git", (HERE / "PKGBUILD.git").read_text(), output)
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as result:
+            print(f"git_commit={commit}", file=result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=["bin", "git", "both"], default="both", nargs="?")
@@ -249,8 +263,7 @@ def main():
     if args.package in ("bin", "both"):
         ready = prepare_binary(args, output)
     if args.package in ("git", "both"):
-        check_upstream("main")
-        render("git", (HERE / "PKGBUILD.git").read_text(), output)
+        prepare_git(args, output)
         ready = True
     if ready and "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as result:
