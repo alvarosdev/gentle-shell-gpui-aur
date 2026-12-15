@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: 0BSD
+name: AUR packages
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 10 * * *"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to prepare
+        type: choice
+        options: [both, bin, git]
+        default: both
+      publish:
+        description: Publish to AUR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: ${{ github.event_name == 'schedule' && 'bin' || inputs.package || 'both' }}
+
+jobs:
+  validate:
+    if: github.event_name != 'schedule' || vars.AUR_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+      version: ${{ steps.prepare.outputs.version }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify upstream and generate package sources
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=("$PACKAGE")
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            args+=(--scheduled)
+          fi
+          python3 packaging/aur/prepare.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: aur-recipes
+          path: out/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: validate
+    if: >-
+      needs.validate.outputs.ready == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    concurrency:
+      group: aur-publish
+      cancel-in-progress: false
+    environment: aur
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Regenerate from this checkout. Never consume an artifact from another runner.
+      - name: Recheck release and push recipes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_VERSION: ${{ needs.validate.outputs.version }}
+          VERIFIED_SHA256: ${{ needs.validate.outputs.sha256 }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: packaging/aur/publish.sh "$PACKAGE" --publish
