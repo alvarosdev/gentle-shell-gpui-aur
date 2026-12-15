@@ -3,6 +3,8 @@
 """Verify upstream downloads and render the two AUR package repositories."""
 
 import argparse
+import base64
+import gzip
 import hashlib
 import io
 import json
@@ -10,16 +12,20 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import tomllib
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 APP = "gentle-shell-gpui"
 REPO = f"Gentleman-Programming/{APP}"
 GITHUB = f"https://github.com/{REPO}"
-ARCH_IMAGE = "docker.io/library/archlinux@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a"
+ARCH_IMAGE = (HERE / "arch-image").read_text().strip()
 
 
 def download(url, limit):
@@ -30,13 +36,37 @@ def download(url, limit):
     ])
 
 
-def latest_binary():
-    endpoint = f"repos/{REPO}/releases/latest"
+def github_api(path):
+    endpoint = f"repos/{REPO}/{path}"
     if os.getenv("GH_TOKEN"):
         response = subprocess.check_output(["gh", "api", endpoint], timeout=60)
     else:
         response = download(f"https://api.github.com/{endpoint}", 2**20)
-    release = json.loads(response)
+    return json.loads(response)
+
+
+def check_upstream(ref):
+    # Inspect the manifest from the same tree, even if main moves during validation.
+    tree = github_api(f"git/trees/{ref}?recursive=1")
+    if tree["truncated"]:
+        raise ValueError("Cannot verify an incomplete upstream tree")
+    files = {item["path"]: item["sha"] for item in tree["tree"] if item["type"] == "blob"}
+    if any(re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\..+)?", path, re.I)
+           for path in files if "/" not in path):
+        raise ValueError("Review the new upstream license file before publishing")
+    manifest = github_api(f"git/blobs/{files['Cargo.toml']}")
+    cargo = tomllib.loads(base64.b64decode(manifest["content"]).decode())
+    if cargo["workspace"]["package"]["license"] != "MIT":
+        raise ValueError("Upstream license changed")
+    if ref == "main":
+        required = {"Cargo.lock", "packaging/linux/gentle-shell-gpui.desktop",
+                    "packaging/icons/icon-512.png"}
+        if missing := required - files.keys():
+            raise ValueError(f"Missing development package sources: {sorted(missing)}")
+
+
+def latest_binary():
+    release = github_api("releases/latest")
     tag = release["tag_name"]
     if release["draft"] or release["prerelease"] or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Expected a stable vMAJOR.MINOR.PATCH release")
@@ -58,7 +88,7 @@ def verify_release_checksums(url, digest, sums_digest):
     sums = download(f"{base}/SHA256SUMS", 65536)
     if hashlib.sha256(sums).hexdigest() != sums_digest:
         raise ValueError("GitHub digest mismatch for SHA256SUMS")
-    hashes = re.findall(rf"^([0-9a-f]{{64}})  {re.escape(filename)}$", sums.decode(), re.M)
+    hashes = re.findall(rf"^([0-9a-f]{{64}}) [ *]{re.escape(filename)}$", sums.decode(), re.M)
     if hashes != [digest]:
         raise ValueError("Missing or conflicting release checksum")
 
@@ -85,24 +115,69 @@ def published_binary_is_current(version, digest):
     return True
 
 
+def check_elf(file, size):
+    # ELF64 little-endian. Require the entry point to be in a file-backed executable segment.
+    header = file.read(64)
+    if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError("Invalid ELF header")
+    kind, machine, version, entry, offset = struct.unpack_from("<HHIQQ", header, 16)
+    ehsize, stride, count = struct.unpack_from("<HHH", header, 52)
+    if (kind not in (2, 3) or machine != 62 or version != 1 or not entry
+            or ehsize != 64 or stride != 56 or offset < 64 or offset + count * stride > size):
+        raise ValueError("Expected an executable x86_64 ELF binary")
+    file.seek(offset)
+    executable = False
+    for _ in range(count):
+        segment, flags, start, address, _, length, memory, _ = struct.unpack("<II6Q", file.read(stride))
+        if start + length > size or (segment == 1 and length > memory):
+            raise ValueError("Invalid ELF segment size")
+        if segment == 1 and flags & 1 and address <= entry < address + length:
+            executable = True
+    if not executable:
+        raise ValueError("Missing executable ELF segment")
+
+
 def check_archive(data, version, digest):
-    # Inspect only. Never extract or run files from a release in the workflow.
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("Invalid archive checksum")
+    # tarfile stops at the tar end marker, before gzip necessarily checks its CRC and length.
+    # Bound the expanded data and never create files named by the archive.
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as compressed, tempfile.TemporaryFile() as raw:
+        while chunk := compressed.read(2**20):
+            if raw.tell() + len(chunk) > 540 * 2**20:
+                raise ValueError("Release archive too large")
+            raw.write(chunk)
+        raw.seek(0)
+        with tarfile.open(fileobj=raw, mode="r:") as tar:
+            check_members(tar, version)
+            raw.seek(tar.offset)
+            if raw.read(1024) != bytes(1024) or any(map(any, iter(lambda: raw.read(65536), b""))):
+                raise ValueError("Invalid tar end marker")
+
+
+def check_members(tar, version):
     folder = f"{APP}-{version}"
     binaries = {APP, "gentle-shell-server"}
     expected = {f"{folder}/{name}" for name in binaries | {APP + ".desktop", APP + ".png"}}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r|gz") as tar:
-        for entry in tar:
-            if entry.name == folder and entry.isdir():
-                continue
-            if entry.name not in expected or not entry.isreg() or not 0 < entry.size <= 256 * 2**20:
-                raise ValueError("Unexpected archive entry")
-            expected.remove(entry.name)
+    for entry in tar:
+        if entry.name == folder and entry.isdir():
+            continue
+        if entry.name not in expected or not entry.isreg() or not 0 < entry.size <= 256 * 2**20:
+            raise ValueError("Unexpected archive entry")
+        expected.remove(entry.name)
+        with tar.extractfile(entry) as file:
             if Path(entry.name).name in binaries:
-                header = tar.extractfile(entry).read(20)
-                if not entry.mode & 0o111 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-                    raise ValueError("Expected an executable x86_64 ELF binary")
+                if not entry.mode & 0o111:
+                    raise ValueError("Missing executable bit")
+                check_elf(file, entry.size)
+            elif entry.name.endswith(".png"):
+                if file.read(24) != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 512, 512):
+                    raise ValueError("Expected a 512x512 PNG icon")
+            else:
+                lines = file.read(65536).decode().splitlines()
+                if (entry.size > 65536 or not {"[Desktop Entry]", "Type=Application", f"Icon={APP}"}.issubset(lines)
+                        or not any(re.fullmatch(rf"Exec={APP}( .*)?", line) for line in lines)):
+                    raise ValueError("Invalid desktop entry")
     if expected:
         raise ValueError("Incomplete release archive")
 
@@ -156,32 +231,39 @@ def main():
     parser.add_argument("--recheck", action="store_true", help="Match the previous validation job")
     args = parser.parse_args()
     output = args.output.resolve()
+    ready = False
     if args.package in ("bin", "both"):
-        version, digest, url, sums_digest = latest_binary()
-        recipe = binary_recipe(version, digest)
-        if args.scheduled and published_binary_is_current(version, digest):
-            print("AUR already has this release")
-            return
-        if args.recheck and (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
-            raise ValueError("Release changed between validation and publication")
-        verify_release_checksums(url, digest, sums_digest)
-        if not args.recheck:
-            check_archive(download(url, 128 * 2**20), version, digest)
-        render("bin", recipe, output)
-        if "GITHUB_OUTPUT" in os.environ:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as result:
-                print(f"version={version}\nsha256={digest}", file=result)
+        ready = prepare_binary(args, output)
     if args.package in ("git", "both"):
-        subprocess.run(["git", "ls-remote", "--exit-code", f"{GITHUB}.git", "refs/heads/main"],
-                       check=True, stdout=subprocess.DEVNULL, timeout=60)
+        check_upstream("main")
         render("git", (HERE / "PKGBUILD.git").read_text(), output)
-    if "GITHUB_OUTPUT" in os.environ:
+        ready = True
+    if ready and "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as result:
             print("ready=true", file=result)
+
+
+def prepare_binary(args, output):
+    version, digest, url, sums_digest = latest_binary()
+    recipe = binary_recipe(version, digest)
+    if args.scheduled and published_binary_is_current(version, digest):
+        print("AUR already has this release")
+        return False
+    if args.recheck and (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
+        raise ValueError("Release changed between validation and publication")
+    check_upstream(f"v{version}")
+    verify_release_checksums(url, digest, sums_digest)
+    if not args.recheck:
+        check_archive(download(url, 128 * 2**20), version, digest)
+    render("bin", recipe, output)
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as result:
+            print(f"version={version}\nsha256={digest}", file=result)
+    return True
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, OSError, EOFError, zlib.error, tarfile.TarError, subprocess.SubprocessError) as error:
         sys.exit(f"Package preparation failed: {error}")

@@ -31,3 +31,31 @@ for variant in bin git; do
   git -C "$repo" archive master | tar -x -C "$scratch/$name"
   diff -ru "out/$name" "$scratch/$name"
 done
+
+# Make bin eligible for an upgrade and git different without a pkgrel bump.
+# Neither remote may move when the second preflight fails.
+for variant in bin git; do
+  repo="$scratch/gentle-shell-gpui-$variant.git"
+  work="$scratch/previous-$variant"
+  git clone --quiet "$repo" "$work"
+  if [[ $variant == bin ]]; then
+    sed -i 's/pkgver = .*/pkgver = 0.0.0/' "$work/.SRCINFO"
+  else
+    echo '# previous recipe' >> "$work/PKGBUILD"
+  fi
+  git -C "$work" commit --quiet -am 'Set previous state'
+  git -C "$work" push --quiet origin master
+done
+
+if packaging/aur/publish.sh both --publish > "$scratch/log" 2>&1; then
+  echo "Expected the unchanged git revision to be rejected" >&2
+  exit 1
+fi
+grep -F 'Recipe changed for gentle-shell-gpui-git. Increment pkgrel' "$scratch/log" || {
+  cat "$scratch/log" >&2
+  exit 1
+}
+for variant in bin git; do
+  repo="$scratch/gentle-shell-gpui-$variant.git"
+  [[ "$(git -C "$repo" rev-parse master)" == "$(git -C "$scratch/previous-$variant" rev-parse HEAD)" ]]
+done
