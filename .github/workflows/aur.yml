@@ -65,16 +65,17 @@ jobs:
           VERIFIED_SHA256: ${{ steps.prepare.outputs.sha256 }}
           VERIFIED_GIT_COMMIT: ${{ steps.prepare.outputs.git_commit }}
         run: packaging/aur/test-publish.sh
-      - name: Build and inspect packages in clean Arch containers
+      - name: Validate packages in clean Arch containers
         if: steps.prepare.outputs.ready == 'true'
         env:
           VERIFIED_GIT_COMMIT: ${{ steps.prepare.outputs.git_commit }}
+          GIT_CHECK_MODE: ${{ github.event_name == 'pull_request' && 'prepare' || 'build' }}
         run: |
           for recipe in "$PWD"/out/gentle-shell-gpui-*; do
             docker run --rm --security-opt=no-new-privileges \
               --mount "type=bind,src=$recipe,dst=/recipe,readonly" \
               --mount "type=bind,src=$PWD/packaging/aur/check-build.sh,dst=/check-build.sh,readonly" \
-              "$(cat packaging/aur/arch-image)" bash /check-build.sh "$VERIFIED_GIT_COMMIT"
+              "$(cat packaging/aur/arch-image)" bash /check-build.sh "$VERIFIED_GIT_COMMIT" "$GIT_CHECK_MODE"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.prepare.outputs.ready == 'true'
