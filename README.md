@@ -57,6 +57,28 @@ Actualiza la aplicación con tu gestor de AUR. El actualizador interno intenta s
 
 Los paquetes indican dependencias opcionales para la integración con Git, XWayland y los códecs de vídeo. Para fondos WebM instala `gst-plugins-good`. Para H.264 y HEVC añade `gst-libav`.
 
+### Actualizar y acelerar el paquete de desarrollo
+
+Los gestores de AUR detectan las nuevas versiones de `-bin` y las revisiones del empaquetado comparando la versión instalada con la publicada en AUR. Para que también comprueben si avanzó `main` de upstream para `-git`, actualiza con el comando del gestor que uses.
+
+```bash
+paru -Syu --devel
+yay -Syu --devel
+```
+
+Con `--devel`, el gestor compara el commit remoto con el que registró al instalar el paquete. Cuando reconstruye `-git`, `pkgver()` calcula la versión a partir del commit descargado. Si migraste de gestor y tus paquetes de desarrollo aún no están registrados, puedes inicializar el seguimiento con `paru --gendb` o `yay --gendb`.
+
+Para conservar el árbol de fuentes y los artefactos de Cargo con `paru`, usa `paru -S --keepsrc gentle-shell-gpui-git` en las compilaciones que quieras acelerar.
+
+Para conservar los artefactos intermedios incluso cuando `makepkg` limpia el árbol de fuentes, usa una [caché de Cargo](https://doc.rust-lang.org/cargo/reference/build-cache.html) fuera de ese árbol. Reutiliza la misma ruta cada vez que reconstruyas el paquete.
+
+```bash
+env CARGO_BUILD_BUILD_DIR="$HOME/.cache/gentle-shell-gpui-build" paru -S gentle-shell-gpui-git
+env CARGO_BUILD_BUILD_DIR="$HOME/.cache/gentle-shell-gpui-build" yay -S gentle-shell-gpui-git
+```
+
+La primera compilación llena la caché y tarda lo habitual. Las siguientes reutilizan los artefactos que sigan siendo válidos. La caché ocupa espacio en disco y se puede borrar para recuperar espacio o forzar una compilación desde cero.
+
 ## Publicar desde GitHub
 
 1. Genera una clave SSH Ed25519 dedicada a la automatización. Registra la pública en una [cuenta de AUR](https://aur.archlinux.org/) con permisos de mantenimiento. El primer push registra un nombre disponible. La clave tiene los permisos de esa cuenta.
