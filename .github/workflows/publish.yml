@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: 0BSD
+name: AUR packages
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to prepare
+        type: choice
+        options: [both, bin, git]
+        default: both
+      publish:
+        description: Publish to AUR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: ${{ inputs.package }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      lock_sha: ${{ steps.prepare.outputs.lock_sha }}
+      ready: ${{ steps.prepare.outputs.ready }}
+      version: ${{ steps.prepare.outputs.version }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+      git_commit: ${{ steps.prepare.outputs.git_commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline tests and lint
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: |
+          python3 -m unittest discover -s packaging/aur -v
+          shellcheck packaging/aur/*.sh
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Verify upstream and generate package sources
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=("$PACKAGE")
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            args+=(--scheduled)
+          fi
+          python3 packaging/aur/prepare.py "${args[@]}"
+      - name: Test both pushes and retries on temporary Git remotes
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_VERSION: ${{ steps.prepare.outputs.version }}
+          VERIFIED_SHA256: ${{ steps.prepare.outputs.sha256 }}
+          VERIFIED_GIT_COMMIT: ${{ steps.prepare.outputs.git_commit }}
+        run: packaging/aur/test-publish.sh
+      - name: Compare recipes with public AUR repositories
+        if: github.event_name == 'push'
+        run: packaging/aur/publish.sh both --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: aur-recipes
+          path: out/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  validate:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(inputs.package == 'both' && '["bin","git"]' || format('["{0}"]', inputs.package)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GIT_CHECK_MODE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'prepare' || 'build' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aur-recipes
+          path: out/
+      - name: Install dependencies in a clean Arch container
+        id: arch
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.package }}
+          CACHE_BUILD: ${{ matrix.package == 'git' && env.GIT_CHECK_MODE == 'build' && github.ref == 'refs/heads/main' }}
+        run: |
+          mounts=()
+          if [[ "$CACHE_BUILD" == true ]]; then
+            mkdir -p "$RUNNER_TEMP/aur-cargo"
+            mounts+=(--mount "type=bind,src=$RUNNER_TEMP/aur-cargo,dst=/cargo-cache")
+          fi
+          docker run --detach --name arch --security-opt=no-new-privileges \
+            --mount "type=bind,src=$PWD/out/gentle-shell-gpui-$VARIANT,dst=/recipe,readonly" \
+            --mount "type=bind,src=$PWD/packaging/aur/check-build.sh,dst=/check-build.sh,readonly" \
+            "${mounts[@]}" "$(cat packaging/aur/arch-image)" sleep infinity
+          docker exec arch bash /check-build.sh --setup
+          if [[ "$CACHE_BUILD" == true ]]; then
+            rust=$(docker exec arch rustc -Vv | sha256sum | cut -d' ' -f1)
+            echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo
+        if: steps.arch.outputs.rust != ''
+        with:
+          path: |
+            ${{ runner.temp }}/aur-cargo/home/registry/index
+            ${{ runner.temp }}/aur-cargo/home/registry/cache
+            ${{ runner.temp }}/aur-cargo/home/git/db
+            ${{ runner.temp }}/aur-cargo/build
+          key: cargo-${{ runner.arch }}-${{ steps.arch.outputs.rust }}-${{ hashFiles('packaging/aur/arch-image', 'packaging/aur/PKGBUILD.git', 'packaging/aur/check-build.sh') }}-${{ needs.prepare.outputs.lock_sha }}
+      - name: Validate Arch package
+        env:
+          VERIFIED_GIT_COMMIT: ${{ needs.prepare.outputs.git_commit }}
+          CACHE_HIT: ${{ steps.cargo.outputs.cache-hit }}
+        run: |
+          if [[ -n "${{ steps.arch.outputs.rust }}" ]]; then
+            echo "Cargo cache hit: ${CACHE_HIT:-false}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          docker exec arch runuser -u builder -- bash /check-build.sh "$VERIFIED_GIT_COMMIT" "$GIT_CHECK_MODE"
+      - name: Stop Arch container
+        if: always()
+        run: docker rm -f arch
+
+  publish:
+    needs: [prepare, validate]
+    if: >-
+      inputs.publish && needs.prepare.outputs.ready == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && inputs.package == 'bin'))
+    concurrency:
+      group: aur-publish
+      cancel-in-progress: false
+    environment: aur
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Regenerate from this checkout. Never consume an artifact from another runner.
+      - name: Recheck release and push recipes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_VERSION: ${{ needs.prepare.outputs.version }}
+          VERIFIED_SHA256: ${{ needs.prepare.outputs.sha256 }}
+          VERIFIED_GIT_COMMIT: ${{ needs.prepare.outputs.git_commit }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: packaging/aur/publish.sh "$PACKAGE" --publish

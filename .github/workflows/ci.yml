@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: 0BSD
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect documentation-only changes
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the PR merge tree or the entire push. Unknown bases get full checks.
+          if git diff --quiet "$BASE" HEAD -- . ':(exclude,glob)**/*.md'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Lint Markdown
+        run: npx --yes markdownlint-cli@0.50.1 '**/*.md' --ignore 'out/**' --disable MD013 MD033 MD041
+
+  packages:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    uses: ./.github/workflows/publish.yml
+    with:
+      package: both
