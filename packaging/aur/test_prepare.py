@@ -37,7 +37,7 @@ class ScheduledBinaryTest(unittest.TestCase):
             ],
         }).encode()
 
-    def run_scheduled(self, published, published_digest):
+    def run_scheduled(self, published, published_digest, verified=None):
         srcinfo = (f"pkgbase = {prepare.APP}-bin\n\tpkgver = {published}\n"
                    f"\tsha256sums = {published_digest}\n\tsha256sums = {self.digest}\n")
         responses = {self.api: self.release, self.aur: srcinfo.encode(),
@@ -50,12 +50,18 @@ class ScheduledBinaryTest(unittest.TestCase):
             self.requests.append(url)
             return responses[url]
 
-        with (patch.object(sys, "argv", self.args), patch.dict(prepare.os.environ, clear=True),
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(sys, "argv", self.args), patch.dict(prepare.os.environ, verified or {}, clear=True),
               patch.object(prepare, "download", side_effect=download),
               patch.object(prepare, "check_upstream"),
               patch.object(prepare, "check_archive") as check_archive,
               patch.object(prepare, "render") as render):
+            summary = Path(directory) / "summary"
+            outputs = Path(directory) / "outputs"
+            prepare.os.environ.update(GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(outputs))
             prepare.main()
+            self.summary = summary.read_text() if summary.exists() else ""
+            self.outputs = outputs.read_text() if outputs.exists() else ""
         return check_archive, render
 
     def test_current_release_skips_downloads_and_render(self):
@@ -63,6 +69,11 @@ class ScheduledBinaryTest(unittest.TestCase):
         self.assertEqual(self.requests, [self.api, self.aur])
         archive.assert_not_called()
         render.assert_not_called()
+        self.assertIn(f"Upstream release: `{self.version}`", self.summary)
+        self.assertIn(f"Published AUR binary version: `{self.version}`", self.summary)
+        self.assertIn("Skipped: AUR already has this release", self.summary)
+        self.assertNotIn("Verified SHA-256", self.summary)
+        self.assertEqual(self.outputs, "")
 
     def test_new_release_checks_manifest_then_archive(self):
         archive, render = self.run_scheduled("9.9.0", "a" * 64)
@@ -70,6 +81,9 @@ class ScheduledBinaryTest(unittest.TestCase):
                                          f"{self.base}/SHA256SUMS", f"{self.base}/{self.filename}"])
         archive.assert_called_once_with(self.archive, self.version, self.digest)
         render.assert_called_once()
+        self.assertIn("Published AUR binary version: `9.9.0`", self.summary)
+        self.assertIn(f"Verified SHA-256: `{self.digest}`", self.summary)
+        self.assertEqual(self.outputs, f"version={self.version}\nsha256={self.digest}\nready=true\n")
 
     def test_replacement_is_rejected_before_download(self):
         with self.assertRaisesRegex(ValueError, "published digest has changed"):
@@ -98,8 +112,52 @@ class ScheduledBinaryTest(unittest.TestCase):
             download.assert_not_called()
 
     def test_aur_unavailable_does_not_skip_validation(self):
-        with patch.object(prepare, "download", side_effect=subprocess.CalledProcessError(22, "curl")):
-            self.assertFalse(prepare.published_binary_is_current(self.version, self.digest))
+        archive, render = self.run_scheduled("[untrusted](https://example.org)", self.digest)
+        archive.assert_called_once()
+        render.assert_called_once()
+        self.assertIn("Published AUR binary version unavailable", self.summary)
+        self.assertNotIn("example.org", self.summary)
+
+    def test_aur_download_failure_does_not_skip_validation(self):
+        release = json.loads(self.release)
+        with (patch.object(sys, "argv", self.args),
+              patch.dict(prepare.os.environ, clear=True),
+              patch.object(prepare, "github_api", return_value=release),
+              patch.object(prepare, "check_upstream"),
+              patch.object(prepare, "download", side_effect=[
+                  subprocess.CalledProcessError(22, "curl"), self.manifest, self.archive]),
+              patch.object(prepare, "check_archive") as archive,
+              patch.object(prepare, "render")):
+            prepare.main()
+        archive.assert_called_once_with(self.archive, self.version, self.digest)
+
+    def test_missing_or_incomplete_release_assets(self):
+        assets = json.loads(self.release)["assets"]
+        for metadata, missing in [
+            (None, self.filename),
+            (assets[:1], "SHA256SUMS"),
+            ([{**assets[0], "state": "new"}, assets[1]], self.filename),
+            ([{"name": self.filename, "state": "uploaded"}, assets[1]], self.filename),
+        ]:
+            with self.subTest(metadata=metadata):
+                release = json.loads(self.release)
+                if metadata is None:
+                    del release["assets"]
+                else:
+                    release["assets"] = metadata
+                with (patch.object(prepare, "github_api", return_value=release),
+                      self.assertRaises(ValueError) as error):
+                    prepare.latest_binary()
+                self.assertEqual(str(error.exception), f"Missing or invalid GitHub digest for {missing}")
+
+    def test_binary_recheck_does_not_write_summary(self):
+        self.args = ["prepare.py", "bin", "--recheck"]
+        archive, render = self.run_scheduled(self.version, self.digest, {
+            "VERIFIED_VERSION": self.version, "VERIFIED_SHA256": self.digest,
+        })
+        archive.assert_not_called()
+        render.assert_called_once()
+        self.assertEqual(self.summary, "")
 
     def test_reject_conflicting_manifest_entries(self):
         manifest = self.manifest + f"{'0' * 64} *{self.filename}\n".encode()
@@ -146,13 +204,18 @@ class UpstreamTest(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as directory,
               patch.dict(prepare.os.environ, clear=True),
               patch.object(prepare, "github_api", return_value={"object": {"sha": commit}}) as api,
-              patch.object(prepare, "check_upstream") as check_upstream,
+              patch.object(prepare, "check_upstream", return_value="b" * 40) as check_upstream,
               patch.object(prepare, "render") as render):
             outputs = Path(directory) / "outputs"
             prepare.os.environ["GITHUB_OUTPUT"] = str(outputs)
-            with patch.object(sys, "argv", ["prepare.py", "git"]):
+            summary = Path(directory) / "summary"
+            prepare.os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+            with patch.object(sys, "argv", ["prepare.py", "git", "--scheduled"]):
                 prepare.main()
+            expected_summary = f"### Development package\n\n- Verified upstream commit: `{commit}`\n\n"
+            self.assertEqual(summary.read_text(), expected_summary)
             self.assertIn(f"git_commit={commit}\n", outputs.read_text())
+            self.assertIn("lock_sha=" + "b" * 40 + "\n", outputs.read_text())
             api.assert_called_once_with("git/ref/heads/main")
             check_upstream.assert_called_once_with(commit, development=True)
             self.assertIn("#branch=main", render.call_args.args[1])
@@ -162,6 +225,7 @@ class UpstreamTest(unittest.TestCase):
             with (patch.dict(prepare.os.environ, {"VERIFIED_GIT_COMMIT": commit}),
                   patch.object(sys, "argv", ["prepare.py", "git", "--recheck"])):
                 prepare.main()
+            self.assertEqual(summary.read_text(), expected_summary)
             api.assert_not_called()
             check_upstream.assert_called_once_with(commit, development=True)
 

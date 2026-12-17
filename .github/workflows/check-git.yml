@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: 0BSD
+name: Check AUR development build
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: vars.AUR_PUBLISH == 'true'
+    uses: ./.github/workflows/publish.yml
+    with:
+      package: git
+
+  repeated-failure:
+    needs: build
+    if: failure() && needs.build.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    steps:
+      - name: Flag consecutive failed weekly checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check-git.yml/runs?event=schedule&status=completed" \
+            --jq "[.workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER)][0] | select(.conclusion == \"failure\") | .html_url")
+          if [[ -n "$previous" ]]; then
+            echo "::error::The previous weekly development check also failed. $previous"
+            echo "The [previous weekly development check]($previous) also failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
