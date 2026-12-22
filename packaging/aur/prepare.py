@@ -63,6 +63,7 @@ def check_upstream(ref, *, development=False):
                     "packaging/icons/icon-512.png"}
         if missing := required - files.keys():
             raise ValueError(f"Missing development package sources: {sorted(missing)}")
+        return files["Cargo.lock"]
 
 
 def latest_binary():
@@ -73,10 +74,12 @@ def latest_binary():
     version = tag[1:]
     filename = f"{APP}-{version}-linux-x86_64.tar.gz"
     base = f"{GITHUB}/releases/download/{tag}/"
-    assets = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
+    assets = {a.get("name"): a.get("digest") for a in (release.get("assets") or [])
+              if a.get("state") == "uploaded"}
     digests = []
     for name in (filename, "SHA256SUMS"):
-        match = re.fullmatch(r"sha256:([0-9a-f]{64})", assets.get(name) or "")
+        asset_digest = assets.get(name)
+        match = re.fullmatch(r"sha256:([0-9a-f]{64})", asset_digest) if isinstance(asset_digest, str) else None
         if not match:
             raise ValueError(f"Missing or invalid GitHub digest for {name}")
         digests.append(match[1])
@@ -93,18 +96,24 @@ def verify_release_checksums(url, digest, sums_digest):
         raise ValueError("Missing or conflicting release checksum")
 
 
-def published_binary_is_current(version, digest):
+def write_summary(args, message):
+    if not args.recheck and (path := os.getenv("GITHUB_STEP_SUMMARY")):
+        with open(path, "a", encoding="utf-8") as summary:
+            print(message, file=summary)
+
+
+def published_binary_is_current(args, version, digest):
     # This lookup skips work only. The publisher checks the AUR Git state before pushing.
     try:
         current = download(f"https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={APP}-bin", 65536)
     except subprocess.CalledProcessError:
-        return False
-    if not current.startswith(f"pkgbase = {APP}-bin\n".encode()):
-        return False
+        current = b""
     published = re.search(rb"^\tpkgver = ([0-9]+\.[0-9]+\.[0-9]+)$", current, re.M)
-    if not published:
+    if not current.startswith(f"pkgbase = {APP}-bin\n".encode()) or not published:
+        write_summary(args, "- Published AUR binary version unavailable")
         return False
     published_version = published[1].decode("ascii")
+    write_summary(args, f"- Published AUR binary version: `{published_version}`")
     if tuple(map(int, published_version.split("."))) > tuple(map(int, version.split("."))):
         raise ValueError("Release is older than the version published on AUR")
     if published_version != version:
@@ -244,11 +253,13 @@ def prepare_git(args, output):
         commit = github_api("git/ref/heads/main")["object"]["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Expected a full upstream Git commit")
-    check_upstream(commit, development=True)
+    lock_sha = check_upstream(commit, development=True)
     render("git", (HERE / "PKGBUILD.git").read_text(), output)
+    write_summary(args, f"### Development package\n\n- Verified upstream commit: `{commit}`\n")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as result:
             print(f"git_commit={commit}", file=result)
+            print(f"lock_sha={lock_sha}", file=result)
 
 
 def main():
@@ -273,8 +284,10 @@ def main():
 def prepare_binary(args, output):
     version, digest, url, sums_digest = latest_binary()
     recipe = binary_recipe(version, digest)
-    if args.scheduled and published_binary_is_current(version, digest):
+    write_summary(args, f"### Binary package\n\n- Upstream release: `{version}`")
+    if args.scheduled and published_binary_is_current(args, version, digest):
         print("AUR already has this release")
+        write_summary(args, "- Skipped: AUR already has this release and matching SHA-256.\n")
         return False
     if args.recheck and (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
         raise ValueError("Release changed between validation and publication")
@@ -282,6 +295,7 @@ def prepare_binary(args, output):
     verify_release_checksums(url, digest, sums_digest)
     if not args.recheck:
         check_archive(download(url, 128 * 2**20), version, digest)
+        write_summary(args, f"- Verified SHA-256: `{digest}`\n")
     render("bin", recipe, output)
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as result:

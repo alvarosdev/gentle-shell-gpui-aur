@@ -5,11 +5,23 @@ set -euo pipefail
 if (( EUID == 0 )); then
   mapfile -t deps < <(awk '$1 == "depends" || $1 == "makedepends" {print $3}' /recipe/.SRCINFO)
   pacman -Syu --needed --noconfirm base-devel desktop-file-utils namcap python-pillow "${deps[@]}"
-  useradd --create-home builder
+  if [[ -d /cargo-cache ]]; then
+    # Match the hosted runner so it can save the files after the container exits.
+    useradd --create-home --uid "$(stat -c %u /cargo-cache)" builder
+  else
+    useradd --create-home builder
+  fi
+  if [[ ${1:-} == --setup ]]; then
+    exit 0
+  fi
   exec runuser -u builder -- bash "$0" "$@"
 fi
 
 cd "$HOME"
+if [[ -d /cargo-cache ]]; then
+  export CARGO_HOME=/cargo-cache/home
+  export CARGO_BUILD_BUILD_DIR=/cargo-cache/build
+fi
 cp /recipe/{PKGBUILD,LICENSE.gpui} .
 if grep -Fxq 'pkgbase = gentle-shell-gpui-git' /recipe/.SRCINFO; then
   if [[ ! ${1:-} =~ ^[0-9a-f]{40}$ ]] || ! grep -Eq '^source=\(".*#branch=main"' PKGBUILD; then
