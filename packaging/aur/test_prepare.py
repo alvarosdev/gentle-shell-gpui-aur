@@ -235,6 +235,7 @@ class UpstreamTest(unittest.TestCase):
             "no copyright": self.bundled.replace(self.copyright, ""),
             "copyright before title": self.copyright + "\n" + self.bundled.replace(self.copyright, ""),
             "copyright after terms": self.bundled + "\nCopyright (c) 2027 Example\n",
+            "too large": self.bundled + " " * 20000,
             "empty": "",
         }.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, "Review the upstream license.*: LICENSE$"):

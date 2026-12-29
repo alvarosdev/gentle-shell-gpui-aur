@@ -174,6 +174,10 @@ class ArchiveTest(unittest.TestCase):
         raw += bytes(-len(raw) % 512)
         for name, offset, field in (
             ("size", 124, b"2_000\0".ljust(12, b"\0")),
+            ("mode", 100, b"4755\0".ljust(8, b"\0")),
+            ("uid", 108, b"1_1\0".ljust(8, b"\0")),
+            ("gid", 116, b"1_1\0".ljust(8, b"\0")),
+            ("mtime", 136, b"1_1\0".ljust(12, b"\0")),
             ("prefix", 345, b"other"),
             ("link", 157, b"/etc/passwd"),
             ("type", 156, b"7"),
@@ -184,6 +188,13 @@ class ArchiveTest(unittest.TestCase):
             header[148:156] = b"%06o\0 " % sum(header)
             with self.subTest(name), self.assertRaisesRegex(ValueError, "Unexpected"):
                 self.check(gzip.compress(raw + header + bytes(4096)))
+
+    def test_expected_files_reject_setuid(self):
+        entry = tarfile.TarInfo(f"{self.folder}/{prepare.APP}")
+        entry.mode = 0o4755
+        with (tarfile.open(fileobj=io.BytesIO(entry.tobuf())) as tar,
+              self.assertRaisesRegex(ValueError, "Unexpected archive header")):
+            prepare.check_members(tar, self.version)
 
     def test_global_pax_header(self):
         output = io.BytesIO()

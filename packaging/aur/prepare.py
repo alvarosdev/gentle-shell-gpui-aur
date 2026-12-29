@@ -64,7 +64,8 @@ def reviewed_license(sha):
         return bundled
     try:
         data = base64.b64decode(github_api(f"git/blobs/{sha}")["content"])
-        if git_blob(data) == sha and license_terms(data.decode()) == license_terms(bundled.decode()):
+        if (git_blob(data) == sha and len(data) <= 16384
+                and license_terms(data.decode()) == license_terms(bundled.decode())):
             return data
     except ValueError:
         pass  # Undecodable content needs the same review as different terms.
@@ -223,7 +224,10 @@ def check_header(file, entry, offset):
             or header[156:157] not in (tarfile.REGTYPE, tarfile.DIRTYPE)
             or not re.fullmatch(r"[ -~]+", name) or name != entry.name + "/" * (entry.isdir() and name[-1] == "/")
             or not re.fullmatch(rb"[0-7]{11}[\0 ]", header[124:136])
-            or any(header[157:257]) or any(header[345:])):
+            # bsdtar tries other formats, such as ISO 9660, if a numeric field is not plain octal.
+            or not all(re.fullmatch(rb"[0-7]*[\0 ]*", header[start:end]) for start, end in (
+                (100, 108), (108, 116), (116, 124), (136, 148), (148, 156), (329, 337), (337, 345)))
+            or any(header[157:257]) or any(header[345:]) or entry.mode & 0o6000):
         raise ValueError("Unexpected archive header")
     size = int(header[124:135], 8)
     return offset + 512 + size + -size % 512
@@ -233,7 +237,7 @@ def check_extra(entry, folder, expected):
     # The recipe installs known names only, but makepkg extracts everything.
     parts = entry.name.split("/")
     if (parts[0] != folder or len(parts) < 2 or {"", ".", ".."} & set(parts)
-            or any(entry.name.startswith(f"{name}/") for name in expected) or entry.mode & 0o6000
+            or any(entry.name.startswith(f"{name}/") for name in expected)
             or entry.size > (0 if entry.isdir() else MAX_FILE)):
         raise ValueError("Unexpected archive entry")
 

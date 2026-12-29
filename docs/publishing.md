@@ -28,6 +28,10 @@ El job de publicación regenera las recetas desde el mismo commit de este reposi
 
 Si cambia el hash de una versión publicada o la versión retrocede, la publicación se detiene. Investiga el cambio en upstream. Para corregir una receta con el mismo `pkgver`, aumenta `pkgrel`. En `PKGBUILD.bin` coloca primero la versión y el hash de la release que quieres corregir. Las versiones posteriores vuelven a `pkgrel=1`. En `PKGBUILD.git`, actualiza la versión de referencia al modificar la receta. Los commits de desarrollo por sí solos se recogen al recompilar.
 
+### Cambios en el tarball de upstream
+
+La preparación ignora los archivos adicionales inofensivos y muestra sus nombres en el registro. Se detiene con `Unexpected archive header` si el tar usa encabezados extendidos, por ejemplo los que genera `tar --format=posix`, porque Python y `bsdtar` pueden interpretarlos de forma distinta. Revisa cómo se generó la release antes de ampliar los formatos aceptados.
+
 ### Cambios de licencia en upstream
 
 La preparación compara el archivo `LICENSE` de upstream con [`LICENSE.gpui`](../packaging/aur/LICENSE.gpui), la copia revisada. Acepta sin intervención los cambios de espaciado y de los años del copyright, por ejemplo `2026-2027`. La receta `-bin` generada incluye el `LICENSE` exacto del tag de la release y su SHA-256, o la copia revisada si el tag no tiene ese archivo. La receta `-git` incluye siempre la copia revisada e instala también el `LICENSE` del checkout como `LICENSE.upstream`.
