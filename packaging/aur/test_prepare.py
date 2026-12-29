@@ -180,15 +180,22 @@ class ScheduledBinaryTest(unittest.TestCase):
 class UpstreamTest(unittest.TestCase):
     development_files = {"Cargo.lock": "456", "packaging/linux/gentle-shell-gpui.desktop": "123",
                          "packaging/icons/icon-512.png": "123"}
+    bundled = (prepare.HERE / "LICENSE.gpui").read_text()
+    copyright = "Copyright (c) 2026 Gentleman Programming and the Gentle Shell GPUI contributors"
 
-    def check_tree(self, license_name, extra=None):
+    def check_tree(self, license_name, extra=None, upstream=None, development=True):
         files = {"Cargo.toml": "123", **(extra or {})}
+        blobs = []
+        if upstream is not None:
+            files["LICENSE"] = prepare.git_blob(upstream)
+            blobs = [{"content": base64.encodebytes(upstream).decode()}]
         tree = {"truncated": False, "tree": [
             {"path": name, "type": "blob", "sha": sha} for name, sha in files.items()
         ]}
         manifest = f'[workspace.package]\nlicense = "{license_name}"'.encode()
-        with patch.object(prepare, "github_api", side_effect=[tree, {"content": base64.b64encode(manifest)}]):
-            return prepare.check_upstream("a" * 40, development=True)
+        with patch.object(prepare, "github_api", side_effect=[
+                tree, *blobs, {"content": base64.b64encode(manifest)}]):
+            return prepare.check_upstream("a" * 40, development=development)
 
     def reviewed_license(self):
         return subprocess.check_output(
@@ -209,9 +216,100 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Review the upstream license files.*: LICENSE$"):
             self.check_tree("MIT", {"LICENSE": "123", **self.development_files})
 
+    def test_year_and_layout_changes_are_accepted(self):
+        for name, line in {
+            "year": self.copyright.replace("2026", "2027"),
+            "range": self.copyright.replace("2026", "2026-2027"),
+            "layout": self.copyright + "  \r\n",
+        }.items():
+            with self.subTest(name):
+                upstream = self.bundled.replace(self.copyright, line).encode()
+                self.assertEqual(self.check_tree("MIT", upstream=upstream, development=False), upstream)
+
+    def test_changed_license_terms_require_review(self):
+        for name, text in {
+            "extra clause": self.bundled + "\nCommercial use requires a paid agreement.\n",
+            "removed term": self.bundled.replace(", sublicense,", ","),
+            "altered term": self.bundled.replace("without restriction", "with restriction"),
+            "other license": "Apache License\n\n" + self.copyright + "\n\nVersion 2.0, January 2004\n",
+            "no copyright": self.bundled.replace(self.copyright, ""),
+            "copyright before title": self.copyright + "\n" + self.bundled.replace(self.copyright, ""),
+            "copyright after terms": self.bundled + "\nCopyright (c) 2027 Example\n",
+            "too large": self.bundled + " " * 20000,
+            "empty": "",
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "Review the upstream license.*: LICENSE$"):
+                self.check_tree("MIT", upstream=text.encode())
+        with self.assertRaisesRegex(ValueError, "Review the upstream license.*: LICENSE$"):
+            self.check_tree("MIT", upstream=self.bundled.encode() + b"\xff")
+
+    def test_other_copyright_changes_require_review(self):
+        for line in (
+            self.copyright.replace("Gentleman Programming", "Example"),
+            f"{self.copyright}, Redistribution Banned Outside The Company",
+            f"{self.copyright}\nCopyright (c) 2027 Example",
+            self.copyright.replace("2026", "2026 Commercial Use Prohibited"),
+            self.copyright.replace("2026", "2026-present"),
+        ):
+            with self.subTest(line), self.assertRaisesRegex(ValueError, "Review the upstream license"):
+                self.check_tree("MIT", upstream=self.bundled.replace(self.copyright, line).encode())
+
+    def rendered(self, variant, upstream, recheck=False):
+        """Render through the command line, with only the network and makepkg replaced."""
+        version, digest = "10.2.0", "d" * 64
+        files = {"Cargo.toml": "manifest", **self.development_files}
+        blobs = {"manifest": b'[workspace.package]\nlicense = "MIT"'}
+        if upstream is not None:
+            files["LICENSE"] = prepare.git_blob(upstream)
+            blobs[files["LICENSE"]] = upstream
+
+        def api(path):
+            if path.startswith("git/trees/"):
+                return {"truncated": False, "tree": [
+                    {"path": name, "type": "blob", "sha": sha} for name, sha in files.items()]}
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": "a" * 40}}
+            return {"content": base64.b64encode(blobs[path.removeprefix("git/blobs/")])}
+
+        def srcinfo(directory):
+            return f"pkgbase = {prepare.APP}-{variant}\n".encode() + (directory / "PKGBUILD").read_bytes()
+
+        with (tempfile.TemporaryDirectory() as output,
+              patch.dict(prepare.os.environ, {"VERIFIED_VERSION": version, "VERIFIED_SHA256": digest,
+                                              "VERIFIED_GIT_COMMIT": "a" * 40}, clear=True),
+              patch.object(sys, "argv", ["prepare.py", variant, "--output", output]
+                           + ["--recheck"] * recheck),
+              patch.object(prepare, "latest_binary", return_value=(version, digest, "url", "sums")),
+              patch.object(prepare, "verify_release_checksums"), patch.object(prepare, "download"),
+              patch.object(prepare, "check_archive"), patch.object(prepare, "github_api", side_effect=api),
+              patch.object(prepare, "srcinfo", side_effect=srcinfo)):
+            prepare.main()
+            directory = Path(output) / f"{prepare.APP}-{variant}"
+            return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    def test_binary_ships_the_upstream_license(self):
+        upstream = self.bundled.replace("2026", "2027").encode()
+        files = self.rendered("bin", upstream)
+        self.assertEqual(files["LICENSE.gpui"], upstream)
+        for name in ("PKGBUILD", ".SRCINFO"):
+            self.assertIn(hashlib.sha256(upstream).hexdigest().encode(), files[name])
+            self.assertNotIn(hashlib.sha256(self.bundled.encode()).hexdigest().encode(), files[name])
+        self.assertEqual(self.rendered("bin", upstream, recheck=True), files)
+        self.assertEqual((prepare.HERE / "LICENSE.gpui").read_text(), self.bundled)
+
+    def test_binary_without_upstream_license_ships_the_bundled_copy(self):
+        files = self.rendered("bin", None)
+        self.assertEqual(files["LICENSE.gpui"], self.bundled.encode())
+        self.assertIn(hashlib.sha256(self.bundled.encode()).hexdigest().encode(), files["PKGBUILD"])
+
+    def test_git_ships_the_bundled_license(self):
+        files = self.rendered("git", self.bundled.replace("2026", "2027").encode())
+        self.assertEqual(files["LICENSE.gpui"], self.bundled.encode())
+        self.assertEqual(files["PKGBUILD"], (prepare.HERE / "PKGBUILD.git").read_bytes())
+
     def test_other_license_file_requires_review(self):
         reviewed = self.reviewed_license()
-        for name in ("LICENSE.md", "COPYING"):
+        for name in ("LICENSE.md", "LICENSE-APACHE", "COPYING", "LICENCE", "license", "UNLICENSE"):
             with self.subTest(name), self.assertRaisesRegex(
                     ValueError, f"Review the upstream license files.*: {name}$"):
                 self.check_tree("MIT", {"LICENSE": reviewed, name: reviewed, **self.development_files})
