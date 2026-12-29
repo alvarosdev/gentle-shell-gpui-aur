@@ -7,7 +7,6 @@ import base64
 import gzip
 import hashlib
 import io
-import itertools
 import json
 import os
 from pathlib import Path
@@ -29,14 +28,7 @@ GITHUB = f"https://github.com/{REPO}"
 ARCH_IMAGE = (HERE / "arch-image").read_text().strip()
 MAX_ENTRIES = 1000
 MAX_FILE = 256 * 2**20
-# Accept only a plain list of capitalized names, so prose cannot pass as a copyright holder.
-NAME = r"(?:[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]*|and|the|its|of|contributors|authors|team|de|van|von)"
-COPYRIGHT = re.compile(rf"Copyright (?:(?:\([cC]\)|©) )?[0-9]{{4}}(?:(?:-|–|, ?)[0-9]{{4}}){{0,3}},?"
-                       rf"(?: {NAME},?){{1,15}}\.?")
-# Title-case terms look like names. False positives only cause a manual review.
-TERMS = re.compile(r"licen[cs]|commercial|permi|prohibit|forbid|restrict|requir|reserv|warrant|patent|gpl"
-                   r"|\b(?:not?|non|never|for|uses?|used|using|only|must|may|shall|cannot|except|excluding"
-                   r"|without|rights?|sale|resale|sell|fees?|paid|pay|terms?|under|subject|if|you|is|are)\b", re.I)
+COPYRIGHT_YEARS = re.compile(r"^(Copyright \(c\)) 20[0-9]{2}(?:-20[0-9]{2})?(?= )", re.M)
 
 
 def download(url, limit):
@@ -61,13 +53,8 @@ def git_blob(data):
 
 
 def license_terms(text):
-    """Return the title and terms, without the copyright lines between them or the layout."""
-    lines = [line for raw in text.splitlines() if (line := " ".join(raw.split()))]
-    terms = list(itertools.dropwhile(
-        lambda line: len(line) <= 120 and COPYRIGHT.fullmatch(line) and not TERMS.search(line), lines[1:]))
-    if not 1 <= len(lines) - 1 - len(terms) <= 5:
-        raise ValueError("Expected one to five copyright lines")
-    return lines[0], " ".join(terms)
+    """Ignore only the layout and the copyright years."""
+    return " ".join(COPYRIGHT_YEARS.sub(r"\1", text).split())
 
 
 def reviewed_license(sha):
@@ -77,8 +64,7 @@ def reviewed_license(sha):
         return bundled
     try:
         data = base64.b64decode(github_api(f"git/blobs/{sha}")["content"])
-        if (git_blob(data) == sha and len(data) <= 16384
-                and license_terms(data.decode()) == license_terms(bundled.decode())):
+        if git_blob(data) == sha and license_terms(data.decode()) == license_terms(bundled.decode()):
             return data
     except ValueError:
         pass  # Undecodable content needs the same review as different terms.
@@ -93,7 +79,7 @@ def check_upstream(ref, *, development=False):
     files = {item["path"]: item["sha"] for item in tree["tree"] if item["type"] == "blob"}
     # LICENSE.gpui is the reviewed copy of the upstream LICENSE. Other terms or files need a new review.
     unreviewed = sorted(path for path in files if path != "LICENSE"
-                        and re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\.[^/]+)?", path, re.I))
+                        and re.fullmatch(r"(LICEN[SC]E|UNLICENSE|COPYING)([._-][^/]*)?", path, re.I))
     license_text = None
     if not unreviewed and "LICENSE" in files:
         license_text = reviewed_license(files["LICENSE"])
@@ -228,12 +214,26 @@ def check_icon(file, size):
         raise ValueError("Invalid PNG end marker")
 
 
+def check_header(file, entry, offset):
+    """Return the next offset. Allow only plain headers that tarfile and bsdtar read alike."""
+    file.seek(offset)
+    header = file.read(512)
+    name = header[:100].split(b"\0")[0].decode("ascii", "replace")
+    if (entry.offset != offset  # A global extended header precedes this entry.
+            or header[156:157] not in (tarfile.REGTYPE, tarfile.DIRTYPE)
+            or not re.fullmatch(r"[ -~]+", name) or name != entry.name + "/" * (entry.isdir() and name[-1] == "/")
+            or not re.fullmatch(rb"[0-7]{11}[\0 ]", header[124:136])
+            or any(header[157:257]) or any(header[345:])):
+        raise ValueError("Unexpected archive header")
+    size = int(header[124:135], 8)
+    return offset + 512 + size + -size % 512
+
+
 def check_extra(entry, folder, expected):
     # The recipe installs known names only, but makepkg extracts everything.
     parts = entry.name.split("/")
-    if (parts[0] != folder or len(parts) < 2 or {"", ".", ".."} & set(parts) or "\0" in entry.name
-            or any(entry.name.startswith(f"{name}/") for name in expected)
-            or not (entry.isreg() or entry.isdir()) or entry.issparse() or entry.mode & 0o6000
+    if (parts[0] != folder or len(parts) < 2 or {"", ".", ".."} & set(parts)
+            or any(entry.name.startswith(f"{name}/") for name in expected) or entry.mode & 0o6000
             or entry.size > (0 if entry.isdir() else MAX_FILE)):
         raise ValueError("Unexpected archive entry")
 
@@ -244,9 +244,11 @@ def check_members(tar, version):
     expected = {f"{folder}/{name}" for name in binaries | {APP + ".desktop", APP + ".png"}}
     seen = set()
     extra = []
+    offset = 0
     for count, entry in enumerate(tar, 1):
         if count > MAX_ENTRIES:
             raise ValueError("Unexpected number of archive entries")
+        offset = check_header(tar.fileobj, entry, offset)
         if entry.name == folder and entry.isdir():
             continue
         if entry.name in seen:
@@ -273,7 +275,7 @@ def check_members(tar, version):
     if expected - seen:
         raise ValueError("Incomplete release archive")
     if extra:
-        # Escape control characters and "##[", which GitHub reads as a command anywhere in a line.
+        # GitHub reads "##[" as a command anywhere in a line.
         print("Ignored extra release entries: "
               + ", ".join(ascii(name[:200]).replace("#", r"\x23") for name in extra))
 

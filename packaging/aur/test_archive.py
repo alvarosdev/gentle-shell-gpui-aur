@@ -117,12 +117,12 @@ class ArchiveTest(unittest.TestCase):
         self.extra = [(self.folder, {"type": tarfile.DIRTYPE}),
                       (f"{self.folder}/docs", {"type": tarfile.DIRTYPE, "mode": 0o755}),
                       (f"{self.folder}/docs/README.md", {"size": 5}),
-                      (f"{self.folder}/\n::error::x\x1b##[error]é", {})]
+                      (f"{self.folder}/##[error]x", {})]
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.check(self.archive())
         self.assertEqual(output.getvalue(), (
             f"Ignored extra release entries: '{self.folder}/docs', '{self.folder}/docs/README.md', "
-            f"'{self.folder}/\\n::error::x\\x1b\\x23\\x23[error]\\xe9'\n"))
+            f"'{self.folder}/\\x23\\x23[error]x'\n"))
 
     def test_unsafe_extra_entries(self):
         inside = f"{self.folder}/extra"
@@ -139,7 +139,12 @@ class ArchiveTest(unittest.TestCase):
             (f"{self.folder}/../extra", {}),
             (f"{self.folder}/./extra", {}),
             (f"{self.folder}//extra", {}),
-            (f"{self.folder}/{prepare.APP}\0é", {}),
+            (f"{self.folder}/\n::error::x", {}),
+            (f"{self.folder}/é", {}),
+            (f"{self.folder}/{'x' * 100}", {}),
+            # tarfile and bsdtar resolve these to different names or sizes.
+            (inside, {"pax_headers": {"GNU.sparse.name": f"{self.folder}/{prepare.APP}", "path": inside}}),
+            (inside, {"size": 1536, "pax_headers": {"size": "1_536"}}),
             (f"{self.folder}/{prepare.APP}", {}),
             (f"{self.folder}/{prepare.APP}", {"type": tarfile.DIRTYPE}),
             (f"{self.folder}/{prepare.APP}/extra", {}),
@@ -158,5 +163,31 @@ class ArchiveTest(unittest.TestCase):
     def test_oversized_extra_file(self):
         entry = tarfile.TarInfo(f"{self.folder}/extra")
         entry.size = 256 * 2**20 + 1
+        with (tarfile.open(fileobj=io.BytesIO(entry.tobuf())) as tar,
+              self.assertRaisesRegex(ValueError, "Unexpected")):
+            prepare.check_members(tar, self.version)
+
+    def test_ambiguous_raw_headers(self):
+        entry = tarfile.TarInfo(f"{self.folder}/extra")
+        entry.size = 1024
+        raw = gzip.decompress(self.archive()).rstrip(b"\0")
+        raw += bytes(-len(raw) % 512)
+        for name, offset, field in (
+            ("size", 124, b"2_000\0".ljust(12, b"\0")),
+            ("prefix", 345, b"other"),
+            ("link", 157, b"/etc/passwd"),
+            ("type", 156, b"7"),
+        ):
+            header = bytearray(entry.tobuf(tarfile.USTAR_FORMAT))
+            header[offset:offset + len(field)] = field
+            header[148:156] = b" " * 8
+            header[148:156] = b"%06o\0 " % sum(header)
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "Unexpected"):
+                self.check(gzip.compress(raw + header + bytes(4096)))
+
+    def test_global_pax_header(self):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w", pax_headers={"path": f"{self.folder}/extra"}) as tar:
+            tar.addfile(tarfile.TarInfo(f"{self.folder}/{prepare.APP}"))
         with self.assertRaisesRegex(ValueError, "Unexpected"):
-            prepare.check_members([entry], self.version)
+            self.check(gzip.compress(output.getvalue()))

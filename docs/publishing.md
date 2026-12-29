@@ -30,9 +30,9 @@ Si cambia el hash de una versión publicada o la versión retrocede, la publicac
 
 ### Cambios de licencia en upstream
 
-La preparación compara el archivo `LICENSE` de upstream con [`LICENSE.gpui`](../packaging/aur/LICENSE.gpui), la copia revisada. Acepta sin intervención los cambios de espaciado y de las líneas de copyright situadas entre el título y los términos, por ejemplo un año o un titular nuevo. La receta `-bin` generada incluye el `LICENSE` exacto del tag de la release y su SHA-256, o la copia revisada si el tag no tiene ese archivo. La receta `-git` incluye siempre la copia revisada e instala también el `LICENSE` del checkout como `LICENSE.upstream`.
+La preparación compara el archivo `LICENSE` de upstream con [`LICENSE.gpui`](../packaging/aur/LICENSE.gpui), la copia revisada. Acepta sin intervención los cambios de espaciado y de los años del copyright, por ejemplo `2026-2027`. La receta `-bin` generada incluye el `LICENSE` exacto del tag de la release y su SHA-256, o la copia revisada si el tag no tiene ese archivo. La receta `-git` incluye siempre la copia revisada e instala también el `LICENSE` del checkout como `LICENSE.upstream`.
 
-La preparación se detiene con `Review the upstream license files` si cambia cualquier término, si una línea de copyright contiene algo más que años y nombres, o si aparece otro archivo de licencia en la raíz. También se detiene si Cargo deja de declarar MIT. Las publicaciones afectadas quedan bloqueadas hasta completar la revisión.
+La preparación se detiene con `Review the upstream license files` si cambia cualquier otro texto, incluido el titular, o si aparece otro archivo de licencia en la raíz. También se detiene si Cargo deja de declarar MIT. Las publicaciones afectadas quedan bloqueadas hasta completar la revisión.
 
 1. Lee los cambios y confirma que la licencia sigue permitiendo distribuir los paquetes.
 2. Si solo cambió `LICENSE`, copia el archivo de upstream en `packaging/aur/LICENSE.gpui` sin modificarlo. Actualiza su SHA-256 en `PKGBUILD.bin` y `PKGBUILD.git`, y aumenta `pkgrel` en `PKGBUILD.git`. Sin ese aumento, la publicación de `-git` se detiene por conflicto con la receta publicada.

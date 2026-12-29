@@ -181,7 +181,7 @@ class UpstreamTest(unittest.TestCase):
     development_files = {"Cargo.lock": "456", "packaging/linux/gentle-shell-gpui.desktop": "123",
                          "packaging/icons/icon-512.png": "123"}
     bundled = (prepare.HERE / "LICENSE.gpui").read_text()
-    copyright = bundled.splitlines()[2]
+    copyright = "Copyright (c) 2026 Gentleman Programming and the Gentle Shell GPUI contributors"
 
     def check_tree(self, license_name, extra=None, upstream=None, development=True):
         files = {"Cargo.toml": "123", **(extra or {})}
@@ -216,11 +216,10 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Review the upstream license files.*: LICENSE$"):
             self.check_tree("MIT", {"LICENSE": "123", **self.development_files})
 
-    def test_copyright_and_layout_changes_are_accepted(self):
+    def test_year_and_layout_changes_are_accepted(self):
         for name, line in {
-            "year": self.copyright.replace("2026", "2026-2027"),
-            "holder": "Copyright (c) 2027 Alan Buscaglia, Gentleman Programming and contributors",
-            "several": f"{self.copyright}\nCopyright © 2027 José O'Brien, Example Inc.",
+            "year": self.copyright.replace("2026", "2027"),
+            "range": self.copyright.replace("2026", "2026-2027"),
             "layout": self.copyright + "  \r\n",
         }.items():
             with self.subTest(name):
@@ -236,7 +235,6 @@ class UpstreamTest(unittest.TestCase):
             "no copyright": self.bundled.replace(self.copyright, ""),
             "copyright before title": self.copyright + "\n" + self.bundled.replace(self.copyright, ""),
             "copyright after terms": self.bundled + "\nCopyright (c) 2027 Example\n",
-            "too large": self.bundled + " " * 20000,
             "empty": "",
         }.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, "Review the upstream license.*: LICENSE$"):
@@ -244,19 +242,13 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Review the upstream license.*: LICENSE$"):
             self.check_tree("MIT", upstream=self.bundled.encode() + b"\xff")
 
-    def test_clause_disguised_as_copyright_requires_review(self):
+    def test_other_copyright_changes_require_review(self):
         for line in (
-            "Copyright (c) 2026 Example. Commercial use requires a paid agreement",
-            "Copyright (c) 2026 Example, not for resale",
-            "Copyright (c) 2026 Example Non-Commercial Use Only",
-            "Copyright (c) 2026 Example, Military Use Prohibited",
-            "Copyright (c) 2026 Example All Rights Reserved",
-            "Copyright (c) 2026 Example (see NOTES.md)",
-            "Copyright (c) 2026 Example under GPLv3",
-            "Copyright holders may revoke this at any time",
-            "Copyright (c) 2026 " + "Examplecompany " * 10,
-            "Copyright (c) 2026 Example\nand must be paid",
-            "Copyright (c) 2026 Example\n" * 6,
+            self.copyright.replace("Gentleman Programming", "Example"),
+            f"{self.copyright}, Redistribution Banned Outside The Company",
+            f"{self.copyright}\nCopyright (c) 2027 Example",
+            self.copyright.replace("2026", "2026 Commercial Use Prohibited"),
+            self.copyright.replace("2026", "2026-present"),
         ):
             with self.subTest(line), self.assertRaisesRegex(ValueError, "Review the upstream license"):
                 self.check_tree("MIT", upstream=self.bundled.replace(self.copyright, line).encode())
@@ -316,7 +308,7 @@ class UpstreamTest(unittest.TestCase):
 
     def test_other_license_file_requires_review(self):
         reviewed = self.reviewed_license()
-        for name in ("LICENSE.md", "COPYING", "LICENCE", "license"):
+        for name in ("LICENSE.md", "LICENSE-APACHE", "COPYING", "LICENCE", "license", "UNLICENSE"):
             with self.subTest(name), self.assertRaisesRegex(
                     ValueError, f"Review the upstream license files.*: {name}$"):
                 self.check_tree("MIT", {"LICENSE": reviewed, name: reviewed, **self.development_files})
