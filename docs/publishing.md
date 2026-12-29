@@ -27,3 +27,11 @@ En las compilaciones completas de `-git` desde `main`, Actions guarda las descar
 El job de publicación regenera las recetas desde el mismo commit de este repositorio y vuelve a comprobar la versión y el hash. Antes del primer envío valida todas las recetas elegidas contra AUR. Solo envía los archivos de empaquetado a la rama `master` de cada repositorio. Los envíos son independientes. Si falla la red tras el primero, reintenta la operación y se omitirán las recetas que ya coincidan.
 
 Si cambia el hash de una versión publicada o la versión retrocede, la publicación se detiene. Investiga el cambio en upstream. Para corregir una receta con el mismo `pkgver`, aumenta `pkgrel`. En `PKGBUILD.bin` coloca primero la versión y el hash de la release que quieres corregir. Las versiones posteriores vuelven a `pkgrel=1`. En `PKGBUILD.git`, actualiza la versión de referencia al modificar la receta. Los commits de desarrollo por sí solos se recogen al recompilar.
+
+### Cambios de licencia en upstream
+
+La preparación se detiene con `Review the upstream license files` si el archivo `LICENSE` de upstream deja de coincidir con [`LICENSE.gpui`](../packaging/aur/LICENSE.gpui) o si aparece otro archivo de licencia en la raíz. Todas las publicaciones quedan bloqueadas hasta completar la revisión.
+
+1. Lee los cambios y confirma que la licencia sigue permitiendo distribuir los paquetes.
+2. Si solo cambió `LICENSE`, copia el archivo de upstream en `packaging/aur/LICENSE.gpui` sin modificarlo. Actualiza su SHA-256 en `PKGBUILD.bin` y `PKGBUILD.git`.
+3. Si cambió el tipo de licencia o hay más archivos, adapta también `license=()`, las recetas y la comprobación de `prepare.py`.

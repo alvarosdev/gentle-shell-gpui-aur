@@ -21,7 +21,7 @@ options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-linux-$CARCH.tar.gz"
         'LICENSE.gpui')
 sha256sums=('0915d406e2d47daa229d8105dfe534916a95eba46ce2717bed87457befe6bd53'
-            '8eac401c1eb950ec8d3dd06904d88caac9ae90ddf5fd3f80db103a0b91c0fc28')
+            '48c9cc4f0f48812c4efb17e1e335e90fa7f39b8d81fe36ebbfc261f7b9e128bc')
 
 package() {
   cd "$srcdir/$_pkgname-$pkgver"

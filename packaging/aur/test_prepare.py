@@ -178,22 +178,43 @@ class ScheduledBinaryTest(unittest.TestCase):
 
 
 class UpstreamTest(unittest.TestCase):
-    def check_tree(self, license_name, extra=()):
-        paths = ["Cargo.toml", *extra]
+    development_files = {"Cargo.lock": "456", "packaging/linux/gentle-shell-gpui.desktop": "123",
+                         "packaging/icons/icon-512.png": "123"}
+
+    def check_tree(self, license_name, extra=None):
+        files = {"Cargo.toml": "123", **(extra or {})}
         tree = {"truncated": False, "tree": [
-            {"path": name, "type": "blob", "sha": "123"} for name in paths
+            {"path": name, "type": "blob", "sha": sha} for name, sha in files.items()
         ]}
         manifest = f'[workspace.package]\nlicense = "{license_name}"'.encode()
         with patch.object(prepare, "github_api", side_effect=[tree, {"content": base64.b64encode(manifest)}]):
-            prepare.check_upstream("a" * 40, development=True)
+            return prepare.check_upstream("a" * 40, development=True)
+
+    def reviewed_license(self):
+        return subprocess.check_output(
+            ["git", "hash-object", "--no-filters", prepare.HERE / "LICENSE.gpui"], text=True).strip()
 
     def test_license_change_requires_review(self):
         with self.assertRaisesRegex(ValueError, "license changed"):
             self.check_tree("Apache-2.0")
 
-    def test_official_license_requires_review(self):
-        with self.assertRaisesRegex(ValueError, "license file"):
-            self.check_tree("MIT", ["LICENSE.md"])
+    def test_reviewed_license_is_accepted(self):
+        files = {"LICENSE": self.reviewed_license(), **self.development_files}
+        self.assertEqual(self.check_tree("MIT", files), "456")
+
+    def test_missing_license_file_is_accepted(self):
+        self.assertEqual(self.check_tree("MIT", self.development_files), "456")
+
+    def test_modified_license_requires_review(self):
+        with self.assertRaisesRegex(ValueError, "Review the upstream license files.*: LICENSE$"):
+            self.check_tree("MIT", {"LICENSE": "123", **self.development_files})
+
+    def test_other_license_file_requires_review(self):
+        reviewed = self.reviewed_license()
+        for name in ("LICENSE.md", "COPYING"):
+            with self.subTest(name), self.assertRaisesRegex(
+                    ValueError, f"Review the upstream license files.*: {name}$"):
+                self.check_tree("MIT", {"LICENSE": reviewed, name: reviewed, **self.development_files})
 
     def test_missing_development_files(self):
         with self.assertRaisesRegex(ValueError, "Missing development package sources"):
