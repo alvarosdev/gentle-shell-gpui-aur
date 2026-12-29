@@ -45,15 +45,23 @@ def github_api(path):
     return json.loads(response)
 
 
+def git_blob(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
 def check_upstream(ref, *, development=False):
     # Read the manifest blob from the selected tree.
     tree = github_api(f"git/trees/{ref}?recursive=1")
     if tree["truncated"]:
         raise ValueError("Cannot verify an incomplete upstream tree")
     files = {item["path"]: item["sha"] for item in tree["tree"] if item["type"] == "blob"}
-    if any(re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\..+)?", path, re.I)
-           for path in files if "/" not in path):
-        raise ValueError("Review the new upstream license file before publishing")
+    # LICENSE.gpui is the reviewed copy of the upstream LICENSE. Anything else needs a new review.
+    reviewed = ("LICENSE", git_blob((HERE / "LICENSE.gpui").read_bytes()))
+    if unreviewed := sorted(path for path, sha in files.items()
+                            if re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\.[^/]+)?", path, re.I)
+                            and (path, sha) != reviewed):
+        raise ValueError("Review the upstream license files and update LICENSE.gpui before publishing: "
+                         + ", ".join(unreviewed))
     manifest = github_api(f"git/blobs/{files['Cargo.toml']}")
     cargo = tomllib.loads(base64.b64decode(manifest["content"]).decode())
     if cargo["workspace"]["package"]["license"] != "MIT":

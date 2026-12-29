@@ -22,7 +22,7 @@ conflicts=("$_pkgname")
 options=('!lto')
 source=("$_pkgname::git+$url.git#branch=main" 'LICENSE.gpui')
 sha256sums=('SKIP'
-            '8eac401c1eb950ec8d3dd06904d88caac9ae90ddf5fd3f80db103a0b91c0fc28')
+            '48c9cc4f0f48812c4efb17e1e335e90fa7f39b8d81fe36ebbfc261f7b9e128bc')
 
 pkgver() {
   cd "$srcdir/$_pkgname"

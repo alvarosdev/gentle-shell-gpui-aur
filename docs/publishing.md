@@ -17,7 +17,7 @@ También puedes publicar desde tu equipo con `./packaging/aur/publish.sh both --
 
 Define la variable del repositorio `AUR_PUBLISH=true` en **Settings → Secrets and variables → Actions → Variables** para habilitar ambas tareas programadas.
 
-- [Update AUR binary](../.github/workflows/update-bin.yml) se ejecuta los días impares de cada mes a las 10:37 UTC. Compara la versión y el SHA-256 del binario oficial con los publicados en AUR. Si coinciden, termina sin descargar los archivos de la release ni generar la receta. Los cambios que solo afectan a `pkgrel` se publican manualmente.
+- [Update AUR binary](../.github/workflows/update-bin.yml) se ejecuta todos los días a las 10:37 UTC. Compara la versión y el SHA-256 del binario oficial con los publicados en AUR. Si coinciden, termina sin descargar los archivos de la release ni generar la receta. Los cambios que solo afectan a `pkgrel` se publican manualmente.
 - [Check AUR development build](../.github/workflows/check-git.yml) compila `-git` los lunes a las 09:17 UTC. Esta tarea nunca publica. Si fallan dos comprobaciones semanales consecutivas, el resumen de Actions enlaza la anterior y añade una anotación de error. La receta pública de `-git` sigue la rama `main` de upstream.
 
 En las compilaciones completas de `-git` desde `main`, Actions guarda las descargas y archivos intermedios de Cargo. La clave incluye la arquitectura, el compilador de Rust, la imagen de Arch, la receta, el script de validación y el contenido de `Cargo.lock`. El resumen indica si se pudo reutilizar la caché.
@@ -27,3 +27,11 @@ En las compilaciones completas de `-git` desde `main`, Actions guarda las descar
 El job de publicación regenera las recetas desde el mismo commit de este repositorio y vuelve a comprobar la versión y el hash. Antes del primer envío valida todas las recetas elegidas contra AUR. Solo envía los archivos de empaquetado a la rama `master` de cada repositorio. Los envíos son independientes. Si falla la red tras el primero, reintenta la operación y se omitirán las recetas que ya coincidan.
 
 Si cambia el hash de una versión publicada o la versión retrocede, la publicación se detiene. Investiga el cambio en upstream. Para corregir una receta con el mismo `pkgver`, aumenta `pkgrel`. En `PKGBUILD.bin` coloca primero la versión y el hash de la release que quieres corregir. Las versiones posteriores vuelven a `pkgrel=1`. En `PKGBUILD.git`, actualiza la versión de referencia al modificar la receta. Los commits de desarrollo por sí solos se recogen al recompilar.
+
+### Cambios de licencia en upstream
+
+La preparación se detiene con `Review the upstream license files` si el archivo `LICENSE` de upstream deja de coincidir con [`LICENSE.gpui`](../packaging/aur/LICENSE.gpui) o si aparece otro archivo de licencia en la raíz. Todas las publicaciones quedan bloqueadas hasta completar la revisión.
+
+1. Lee los cambios y confirma que la licencia sigue permitiendo distribuir los paquetes.
+2. Si solo cambió `LICENSE`, copia el archivo de upstream en `packaging/aur/LICENSE.gpui` sin modificarlo. Actualiza su SHA-256 en `PKGBUILD.bin` y `PKGBUILD.git`.
+3. Si cambió el tipo de licencia o hay más archivos, adapta también `license=()`, las recetas y la comprobación de `prepare.py`.
