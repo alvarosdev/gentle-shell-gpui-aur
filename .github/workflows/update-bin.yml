@@ -18,7 +18,8 @@ jobs:
 
   report:
     needs: update
-    if: always() && contains(fromJSON('["success", "failure"]'), needs.update.result)
+    # A job that times out may end as cancelled, so report that too.
+    if: always() && needs.update.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -35,8 +36,9 @@ jobs:
         run: |
           title='La actualización automática de gentle-shell-gpui-bin está fallando'
           issue=$(TITLE="$title" gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | head -n 1)
-          if [[ "$RESULT" == failure && -z "$issue" ]]; then
+            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number')
+          issue=${issue%%$'\n'*}
+          if [[ "$RESULT" != success && -z "$issue" ]]; then
             printf '%s\n\n%s\n' \
               "La tarea programada no pudo publicar en AUR. El error está en el registro de [la primera ejecución fallida]($RUN_URL)." \
               'La tarea se repite según su programación. Este issue se cerrará cuando vuelva a terminar bien.' |
