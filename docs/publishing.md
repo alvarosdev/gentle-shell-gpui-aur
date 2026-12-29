@@ -17,8 +17,10 @@ También puedes publicar desde tu equipo con `./packaging/aur/publish.sh both --
 
 Define la variable del repositorio `AUR_PUBLISH=true` en **Settings → Secrets and variables → Actions → Variables** para habilitar ambas tareas programadas.
 
-- [Update AUR binary](../.github/workflows/update-bin.yml) se ejecuta todos los días a las 10:37 UTC. Compara la versión y el SHA-256 del binario oficial con los publicados en AUR. Si coinciden, termina sin descargar los archivos de la release ni generar la receta. Los cambios que solo afectan a `pkgrel` se publican manualmente.
+- [Update AUR binary](../.github/workflows/update-bin.yml) se ejecuta todos los días a las 10:37 UTC. Compara la versión y el SHA-256 del binario oficial con los publicados en AUR. Si coinciden, termina sin descargar los archivos de la release ni generar la receta. Los cambios que solo afectan a `pkgrel` se publican manualmente. Si la tarea falla, abre un issue con el enlace a la ejecución y lo cierra cuando vuelve a terminar bien.
 - [Check AUR development build](../.github/workflows/check-git.yml) compila `-git` los lunes a las 09:17 UTC. Esta tarea nunca publica. Si fallan dos comprobaciones semanales consecutivas, el resumen de Actions enlaza la anterior y añade una anotación de error. La receta pública de `-git` sigue la rama `main` de upstream.
+
+GitHub desactiva las tareas programadas tras 60 días sin actividad en un repositorio público. Para evitarlo, `Update AUR binary` vuelve a habilitar ambos workflows en cada ejecución, salvo que alguien los haya desactivado manualmente.
 
 En las compilaciones completas de `-git` desde `main`, Actions guarda las descargas y archivos intermedios de Cargo. La clave incluye la arquitectura, el compilador de Rust, la imagen de Arch, la receta, el script de validación y el contenido de `Cargo.lock`. El resumen indica si se pudo reutilizar la caché.
 
