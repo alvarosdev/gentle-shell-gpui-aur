@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 """Test release contents independently of the hashes supplied by GitHub."""
+import contextlib
 import gzip
 import hashlib
 import io
@@ -27,6 +28,7 @@ class ArchiveTest(unittest.TestCase):
         self.folder = f"{prepare.APP}-{self.version}"
         # Use a real, small x86_64 ELF on the Linux build runner. Never execute it.
         self.elf = Path("/usr/bin/true").read_bytes()
+        self.extra = []
         self.files = {
             prepare.APP: self.elf,
             "gentle-shell-server": self.elf,
@@ -43,6 +45,11 @@ class ArchiveTest(unittest.TestCase):
                 entry.mode = 0o755
                 entry.size = len(content)
                 tar.addfile(entry, io.BytesIO(content))
+            for name, fields in self.extra:
+                entry = tarfile.TarInfo(name)
+                for field, value in fields.items():
+                    setattr(entry, field, value)
+                tar.addfile(entry, io.BytesIO(bytes(entry.size)))
         return output.getvalue()
 
     def check(self, data):
@@ -100,10 +107,56 @@ class ArchiveTest(unittest.TestCase):
                 self.files[name] = original
                 self.check(data)
 
-    def test_extra_or_missing_file(self):
-        self.files["extra"] = b"x"
-        with self.assertRaisesRegex(ValueError, "Unexpected"):
-            self.check(self.archive())
-        del self.files["extra"], self.files["gentle-shell-server"]
+    def test_missing_file(self):
+        del self.files["gentle-shell-server"]
+        self.extra = [(f"{self.folder}/README.md", {})]
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             self.check(self.archive())
+
+    def test_harmless_extra_files_are_reported(self):
+        self.extra = [(self.folder, {"type": tarfile.DIRTYPE}),
+                      (f"{self.folder}/docs", {"type": tarfile.DIRTYPE, "mode": 0o755}),
+                      (f"{self.folder}/docs/README.md", {"size": 5}),
+                      (f"{self.folder}/\n::error::x\x1b##[error]é", {})]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.check(self.archive())
+        self.assertEqual(output.getvalue(), (
+            f"Ignored extra release entries: '{self.folder}/docs', '{self.folder}/docs/README.md', "
+            f"'{self.folder}/\\n::error::x\\x1b\\x23\\x23[error]\\xe9'\n"))
+
+    def test_unsafe_extra_entries(self):
+        inside = f"{self.folder}/extra"
+        for name, fields in [
+            (inside, {"type": tarfile.SYMTYPE, "linkname": "/etc/passwd"}),
+            (inside, {"type": tarfile.LNKTYPE, "linkname": f"{self.folder}/{prepare.APP}"}),
+            (inside, {"type": tarfile.CHRTYPE}),
+            (inside, {"type": tarfile.FIFOTYPE}),
+            (inside, {"mode": 0o4755}),
+            (inside, {"mode": 0o2755}),
+            ("extra", {}),
+            (f"{self.folder}-other/extra", {}),
+            (f"/{inside}", {}),
+            (f"{self.folder}/../extra", {}),
+            (f"{self.folder}/./extra", {}),
+            (f"{self.folder}//extra", {}),
+            (f"{self.folder}/{prepare.APP}\0é", {}),
+            (f"{self.folder}/{prepare.APP}", {}),
+            (f"{self.folder}/{prepare.APP}", {"type": tarfile.DIRTYPE}),
+            (f"{self.folder}/{prepare.APP}/extra", {}),
+        ]:
+            with self.subTest(name=name, fields=fields), self.assertRaisesRegex(ValueError, "Unexpected"):
+                self.extra = [(name, fields)]
+                self.check(self.archive())
+
+    def test_duplicate_and_excessive_entries(self):
+        for extra in ([(f"{self.folder}/extra", {})] * 2,
+                      [(f"{self.folder}/{number}", {}) for number in range(prepare.MAX_ENTRIES)]):
+            with self.subTest(count=len(extra)), self.assertRaisesRegex(ValueError, "Unexpected"):
+                self.extra = extra
+                self.check(self.archive())
+
+    def test_oversized_extra_file(self):
+        entry = tarfile.TarInfo(f"{self.folder}/extra")
+        entry.size = 256 * 2**20 + 1
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            prepare.check_members([entry], self.version)

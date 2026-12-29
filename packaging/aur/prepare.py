@@ -7,6 +7,7 @@ import base64
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,16 @@ APP = "gentle-shell-gpui"
 REPO = f"Gentleman-Programming/{APP}"
 GITHUB = f"https://github.com/{REPO}"
 ARCH_IMAGE = (HERE / "arch-image").read_text().strip()
+MAX_ENTRIES = 1000
+MAX_FILE = 256 * 2**20
+# Accept only a plain list of capitalized names, so prose cannot pass as a copyright holder.
+NAME = r"(?:[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]*|and|the|its|of|contributors|authors|team|de|van|von)"
+COPYRIGHT = re.compile(rf"Copyright (?:(?:\([cC]\)|©) )?[0-9]{{4}}(?:(?:-|–|, ?)[0-9]{{4}}){{0,3}},?"
+                       rf"(?: {NAME},?){{1,15}}\.?")
+# Title-case terms look like names. False positives only cause a manual review.
+TERMS = re.compile(r"licen[cs]|commercial|permi|prohibit|forbid|restrict|requir|reserv|warrant|patent|gpl"
+                   r"|\b(?:not?|non|never|for|uses?|used|using|only|must|may|shall|cannot|except|excluding"
+                   r"|without|rights?|sale|resale|sell|fees?|paid|pay|terms?|under|subject|if|you|is|are)\b", re.I)
 
 
 def download(url, limit):
@@ -49,17 +60,46 @@ def git_blob(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
+def license_terms(text):
+    """Return the title and terms, without the copyright lines between them or the layout."""
+    lines = [line for raw in text.splitlines() if (line := " ".join(raw.split()))]
+    terms = list(itertools.dropwhile(
+        lambda line: len(line) <= 120 and COPYRIGHT.fullmatch(line) and not TERMS.search(line), lines[1:]))
+    if not 1 <= len(lines) - 1 - len(terms) <= 5:
+        raise ValueError("Expected one to five copyright lines")
+    return lines[0], " ".join(terms)
+
+
+def reviewed_license(sha):
+    """Return the upstream LICENSE, or None if its terms differ from the reviewed copy."""
+    bundled = (HERE / "LICENSE.gpui").read_bytes()
+    if sha == git_blob(bundled):
+        return bundled
+    try:
+        data = base64.b64decode(github_api(f"git/blobs/{sha}")["content"])
+        if (git_blob(data) == sha and len(data) <= 16384
+                and license_terms(data.decode()) == license_terms(bundled.decode())):
+            return data
+    except ValueError:
+        pass  # Undecodable content needs the same review as different terms.
+    return None
+
+
 def check_upstream(ref, *, development=False):
     # Read the manifest blob from the selected tree.
     tree = github_api(f"git/trees/{ref}?recursive=1")
     if tree["truncated"]:
         raise ValueError("Cannot verify an incomplete upstream tree")
     files = {item["path"]: item["sha"] for item in tree["tree"] if item["type"] == "blob"}
-    # LICENSE.gpui is the reviewed copy of the upstream LICENSE. Anything else needs a new review.
-    reviewed = ("LICENSE", git_blob((HERE / "LICENSE.gpui").read_bytes()))
-    if unreviewed := sorted(path for path, sha in files.items()
-                            if re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\.[^/]+)?", path, re.I)
-                            and (path, sha) != reviewed):
+    # LICENSE.gpui is the reviewed copy of the upstream LICENSE. Other terms or files need a new review.
+    unreviewed = sorted(path for path in files if path != "LICENSE"
+                        and re.fullmatch(r"(LICENSE|LICENCE|COPYING)(\.[^/]+)?", path, re.I))
+    license_text = None
+    if not unreviewed and "LICENSE" in files:
+        license_text = reviewed_license(files["LICENSE"])
+        if license_text is None:
+            unreviewed = ["LICENSE"]
+    if unreviewed:
         raise ValueError("Review the upstream license files and update LICENSE.gpui before publishing: "
                          + ", ".join(unreviewed))
     manifest = github_api(f"git/blobs/{files['Cargo.toml']}")
@@ -72,6 +112,7 @@ def check_upstream(ref, *, development=False):
         if missing := required - files.keys():
             raise ValueError(f"Missing development package sources: {sorted(missing)}")
         return files["Cargo.lock"]
+    return license_text
 
 
 def latest_binary():
@@ -187,16 +228,36 @@ def check_icon(file, size):
         raise ValueError("Invalid PNG end marker")
 
 
+def check_extra(entry, folder, expected):
+    # The recipe installs known names only, but makepkg extracts everything.
+    parts = entry.name.split("/")
+    if (parts[0] != folder or len(parts) < 2 or {"", ".", ".."} & set(parts) or "\0" in entry.name
+            or any(entry.name.startswith(f"{name}/") for name in expected)
+            or not (entry.isreg() or entry.isdir()) or entry.issparse() or entry.mode & 0o6000
+            or entry.size > (0 if entry.isdir() else MAX_FILE)):
+        raise ValueError("Unexpected archive entry")
+
+
 def check_members(tar, version):
     folder = f"{APP}-{version}"
     binaries = {APP, "gentle-shell-server"}
     expected = {f"{folder}/{name}" for name in binaries | {APP + ".desktop", APP + ".png"}}
-    for entry in tar:
+    seen = set()
+    extra = []
+    for count, entry in enumerate(tar, 1):
+        if count > MAX_ENTRIES:
+            raise ValueError("Unexpected number of archive entries")
         if entry.name == folder and entry.isdir():
             continue
-        if entry.name not in expected or not entry.isreg() or not 0 < entry.size <= 256 * 2**20:
+        if entry.name in seen:
+            raise ValueError("Unexpected duplicate archive entry")
+        seen.add(entry.name)
+        if entry.name not in expected:
+            check_extra(entry, folder, expected)
+            extra.append(entry.name)
+            continue
+        if not entry.isreg() or not 0 < entry.size <= MAX_FILE:
             raise ValueError("Unexpected archive entry")
-        expected.remove(entry.name)
         with tar.extractfile(entry) as file:
             if Path(entry.name).name in binaries:
                 if not entry.mode & 0o111:
@@ -209,8 +270,12 @@ def check_members(tar, version):
                 if (entry.size > 65536 or not {"[Desktop Entry]", "Type=Application", f"Icon={APP}"}.issubset(lines)
                         or not any(re.fullmatch(rf"Exec={APP}( .*)?", line) for line in lines)):
                     raise ValueError("Invalid desktop entry")
-    if expected:
+    if expected - seen:
         raise ValueError("Incomplete release archive")
+    if extra:
+        # Escape control characters and "##[", which GitHub reads as a command anywhere in a line.
+        print("Ignored extra release entries: "
+              + ", ".join(ascii(name[:200]).replace("#", r"\x23") for name in extra))
 
 
 def binary_recipe(version, digest):
@@ -239,12 +304,16 @@ def srcinfo(directory):
     ])
 
 
-def render(variant, recipe, output):
+def render(variant, recipe, output, license_text=None):
     directory = output / f"{APP}-{variant}"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "PKGBUILD").write_text(recipe)
     for source in [ROOT / "LICENSE", HERE / "REUSE.toml", HERE / "LICENSE.gpui"]:
         shutil.copyfile(source, directory / source.name)
+    if license_text is not None:
+        bundled = (HERE / "LICENSE.gpui").read_bytes()
+        recipe = recipe.replace(hashlib.sha256(bundled).hexdigest(), hashlib.sha256(license_text).hexdigest())
+        (directory / "LICENSE.gpui").write_bytes(license_text)
+    (directory / "PKGBUILD").write_text(recipe)
     info = srcinfo(directory)
     if not info.startswith(f"pkgbase = {APP}-{variant}\n".encode()):
         raise ValueError("Unexpected makepkg output")
@@ -299,12 +368,12 @@ def prepare_binary(args, output):
         return False
     if args.recheck and (version, digest) != (os.environ["VERIFIED_VERSION"], os.environ["VERIFIED_SHA256"]):
         raise ValueError("Release changed between validation and publication")
-    check_upstream(f"v{version}")
+    license_text = check_upstream(f"v{version}")
     verify_release_checksums(url, digest, sums_digest)
     if not args.recheck:
         check_archive(download(url, 128 * 2**20), version, digest)
         write_summary(args, f"- Verified SHA-256: `{digest}`\n")
-    render("bin", recipe, output)
+    render("bin", recipe, output, license_text)
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as result:
             print(f"version={version}\nsha256={digest}", file=result)
