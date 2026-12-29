@@ -15,3 +15,44 @@ jobs:
     with:
       package: bin
       publish: true
+
+  report:
+    needs: update
+    if: always() && contains(fromJSON('["success", "failure"]'), needs.update.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open or close the failure issue
+        env:
+          RESULT: ${{ needs.update.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='La actualización automática de gentle-shell-gpui-bin está fallando'
+          issue=$(TITLE="$title" gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | head -n 1)
+          if [[ "$RESULT" == failure && -z "$issue" ]]; then
+            printf '%s\n\n%s\n' \
+              "La tarea programada no pudo publicar en AUR. El error está en el registro de [la primera ejecución fallida]($RUN_URL)." \
+              'La tarea se repite según su programación. Este issue se cerrará cuando vuelva a terminar bien.' |
+              gh issue create --title "$title" --body-file -
+          elif [[ "$RESULT" == success && -n "$issue" ]]; then
+            gh issue close "$issue" --comment "La tarea volvió a terminar bien en [esta ejecución]($RUN_URL)."
+          fi
+      # GitHub disables schedules after 60 days without repository activity.
+      # Publishing to AUR does not count, so renew both workflows on every run.
+      - name: Keep the schedules enabled
+        if: always()
+        run: |
+          for workflow in update-bin.yml check-git.yml; do
+            state=$(gh api "repos/$GH_REPO/actions/workflows/$workflow" --jq .state)
+            # Leave a workflow alone if someone disabled it on purpose.
+            if [[ "$state" != disabled_manually ]]; then
+              gh api --silent --method PUT "repos/$GH_REPO/actions/workflows/$workflow/enable"
+            fi
+          done
