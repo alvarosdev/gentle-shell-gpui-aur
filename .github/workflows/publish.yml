@@ -10,6 +10,10 @@ on:
       publish:
         type: boolean
         default: false
+    secrets:
+      # Only callers that publish need to pass it. If omitted, it resolves to an empty string.
+      AUR_SSH_PRIVATE_KEY:
+        required: false
   workflow_dispatch:
     inputs:
       package:
