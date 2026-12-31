@@ -15,6 +15,9 @@ jobs:
     with:
       package: bin
       publish: true
+    # The aur environment supplies the value, but the caller must still pass it by name.
+    secrets:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
 
   report:
     needs: update
